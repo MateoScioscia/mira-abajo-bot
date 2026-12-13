@@ -53,6 +53,7 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp")
 SLOTS = [(12, 30), (19, 30), (22, 0)]        # franjas de publicación (hora Argentina)
 SLOT_WINDOW_MIN = 100                        # minutos en que una franja sigue "abierta"
 MAX_PER_DAY = 3
+MAX_BATCHES_PER_RUN = int(os.environ.get("MAX_BATCHES_PER_RUN", "6"))   # el resto sigue en la próxima corrida
 MIN_SOURCE_SIDE = 540                        # videos más chicos que esto se marcan para revisar
 
 
@@ -454,6 +455,21 @@ def main() -> int:
         return 0
 
     failed = 0
+    published = False
+    # Si la franja está abierta, primero se publica (así una tanda grande de ediciones no la demora).
+    if due and publish_queue(drive, f):          # con la cola vacía se espera a lo que se edite ahora
+        print(f"--- Instagram ({why}) ---", flush=True)
+        published = True
+        try:
+            publish_one(drive, f, root, test=test)
+        except Exception:
+            failed += 1
+            traceback.print_exc()
+
+    if len(batches) > MAX_BATCHES_PER_RUN:
+        print(f"Hay {len(batches)} lotes: se editan {MAX_BATCHES_PER_RUN} ahora y el resto en las próximas corridas",
+              flush=True)
+        batches = batches[:MAX_BATCHES_PER_RUN]
     for n, b in enumerate(batches, 1):
         print(f"--- Lote {n}/{len(batches)} ---", flush=True)
         t0 = time.time()
@@ -475,6 +491,8 @@ def main() -> int:
                 traceback.print_exc()
 
     # publicación (se vuelve a evaluar: lo recién editado también puede salir si la franja está abierta)
+    if published:
+        return 1 if failed else 0
     due, why = publish_due(drive, f, force, root)
     if due:
         print(f"--- Instagram ({why}) ---", flush=True)

@@ -1,0 +1,5 @@
+opencv-python-headless>=4.8
+numpy>=1.26
+pillow>=10.0
+imageio-ffmpeg>=0.5
+pillow-heif>=0.16

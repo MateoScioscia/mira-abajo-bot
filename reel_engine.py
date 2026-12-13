@@ -1,0 +1,491 @@
+"""
+Motor de edición de reels "Mirá Abajo".
+
+- Comentarios (capturas de Instagram) -> globitos con SOLO el texto (sin usuario, foto, likes, "Responder").
+- Repartidos de forma pareja en toda la duración; mitad apilados abajo, resto arriba; "pop" al aparecer.
+- Marca de agua (ícono IG + @nombre): se marca una vez con un rectángulo y se rastrea en todo el cuadro,
+  aunque cambie de lugar; se difumina donde aparezca.
+- Recorte opcional del final (outros / propaganda).
+
+Solo depende de numpy, opencv-python, pillow e imageio-ffmpeg (trae ffmpeg incluido).
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional, Sequence
+
+import cv2
+import imageio_ffmpeg
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
+
+FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+
+# ---------------- parámetros de estilo ----------------
+W, H, FPS = 720, 1280, 30
+SR = 48000
+SCALE = 0.42             # px de la captura -> px del video (tamaño del texto)
+PAD_X, PAD_Y = 24, 14    # margen interno del globito
+RADIUS = 20
+GAP = 6                  # separación vertical entre globitos
+STEP_X = 28              # corrimiento diagonal por globito
+START_X = 40
+BOTTOM_EDGE = 1240       # borde inferior de la pila de abajo
+TOP_EDGE = 80            # borde superior de la pila de arriba
+ANIM = 0.18              # duración de la animación de entrada (s)
+POP_GAIN = 0.55          # volumen del pop
+WM_THRESHOLD = 0.85      # similitud que por sí sola confirma una posición de la marca
+WM_ANCHOR_MIN = 0.6      # similitud mínima para contar hacia una posición estable
+WM_STABLE = 15           # cuadros en el mismo lugar para confirmar una posición (0,5 s)
+WM_ACCEPT = 0.5          # similitud mínima en una posición confirmada
+WM_HOLD = 8              # cuadros extra de blur antes/después (fundidos)
+WM_MAX_GAP = FPS         # huecos sin detección <= 1 s se cubren con la posición más cercana
+WM_SEARCH_SCALE = 0.5    # la búsqueda se hace a media resolución (más rápido)
+
+ProgressFn = Optional[Callable[[float, str], None]]
+
+_FIT = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1")
+
+
+def _progress(cb: ProgressFn, value: float, text: str) -> None:
+    if cb:
+        cb(max(0.0, min(1.0, value)), text)
+
+
+# ---------------- video: info y cuadros ----------------
+def probe_duration(video: str | Path) -> float:
+    out = subprocess.run([FFMPEG, "-hide_banner", "-i", str(video)], capture_output=True, text=True,
+                         errors="ignore").stderr
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", out)
+    if not m:
+        raise ValueError("No pude leer la duración del video.")
+    h, mi, s = m.groups()
+    return int(h) * 3600 + int(mi) * 60 + float(s)
+
+
+def has_audio(video: str | Path) -> bool:
+    out = subprocess.run([FFMPEG, "-hide_banner", "-i", str(video)], capture_output=True, text=True,
+                         errors="ignore").stderr
+    return "Audio:" in out
+
+
+def grab_frame(video: str | Path, t: float) -> np.ndarray:
+    """Cuadro en el segundo t, ya llevado a 720x1280, en RGB."""
+    raw = subprocess.run([FFMPEG, "-v", "error", "-ss", f"{max(0.0, t):.3f}", "-i", str(video),
+                          "-frames:v", "1", "-vf", _FIT, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         capture_output=True).stdout
+    if len(raw) < W * H * 3:
+        raise ValueError(f"No pude leer el cuadro del segundo {t:.1f}.")
+    return np.frombuffer(raw, np.uint8)[: W * H * 3].reshape(H, W, 3).copy()
+
+
+def _frame_reader(video: str | Path, duration: float, pix_fmt: str) -> subprocess.Popen:
+    return subprocess.Popen([FFMPEG, "-v", "error", "-i", str(video), "-t", f"{duration:.3f}",
+                             "-vf", f"{_FIT},fps={FPS}", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-"],
+                            stdout=subprocess.PIPE)
+
+
+# ---------------- comentarios -> globitos ----------------
+def _runs(mask: np.ndarray, min_len: int = 1) -> list[tuple[int, int]]:
+    out, s = [], None
+    for i, v in enumerate(mask):
+        if v and s is None:
+            s = i
+        elif not v and s is not None:
+            if i - s >= min_len:
+                out.append((s, i))
+            s = None
+    if s is not None and len(mask) - s >= min_len:
+        out.append((s, len(mask)))
+    return out
+
+
+@dataclass
+class Bubble:
+    image: Image.Image   # RGBA con sombra
+    pad: int             # margen de sombra alrededor del globito
+    w: int               # ancho del globito
+    h: int               # alto del globito
+
+
+def make_bubble(src: str | Path | Image.Image) -> Bubble:
+    img = (src if isinstance(src, Image.Image) else Image.open(src)).convert("RGB")
+    rgb = np.asarray(img, dtype=np.int16)
+    g = np.asarray(img.convert("L"), dtype=np.int16)
+    bgc = np.median(rgb[:6].reshape(-1, 3), axis=0).astype(np.int16)   # color de fondo (fila superior)
+    light = bgc.mean() > 128                                           # captura en modo claro
+    txt = (255 - g) if light else g                                    # texto principal = "brillante"
+
+    x0, x1 = int(img.width * 0.12), int(img.width * 0.86)              # columna de texto: sin avatar ni likes
+    col = txt[:, x0:x1]
+    main = col > 215                                                   # texto principal (usuario y comentario)
+    lines = _runs(main.sum(axis=1) > 3, min_len=6)
+    if not lines:
+        raise ValueError("No encontré texto en una de las capturas.")
+    # La primera línea es el usuario si al lado tiene texto gris ("9 sem · del autor")
+    first = lines[0]
+    gray = ((col[first[0]:first[1]] > 110) & (col[first[0]:first[1]] < 190)).sum()
+    text_lines = lines[1:] if (len(lines) > 1 and gray > 40) else lines
+    ty0, ty1 = text_lines[0][0], text_lines[-1][1]
+
+    band_rgb = rgb[ty0:ty1, x0:x1]
+    ink = (np.abs(band_rgb - bgc).sum(axis=2) > 90).any(axis=0)        # incluye emojis de color
+    xs = np.where(ink)[0]
+    tx0, tx1 = x0 + int(xs[0]), x0 + int(xs[-1]) + 1
+    text = img.crop((max(0, tx0 - 2), max(0, ty0 - 4), min(img.width, tx1 + 2), min(img.height, ty1 + 6)))
+    text = text.resize((max(1, round(text.width * SCALE)), max(1, round(text.height * SCALE))), Image.LANCZOS)
+
+    bw, bh = text.width + 2 * PAD_X, text.height + 2 * PAD_Y
+    bubble = Image.new("RGB", (bw, bh), tuple(int(v) for v in bgc))
+    bubble.paste(text, (PAD_X, PAD_Y))
+    mask = Image.new("L", (bw, bh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, bw - 1, bh - 1], RADIUS, fill=255)
+    pad = 28
+    canvas = Image.new("RGBA", (bw + 2 * pad, bh + 2 * pad), (0, 0, 0, 0))
+    shadow = Image.new("L", canvas.size, 0)
+    ImageDraw.Draw(shadow).rounded_rectangle([pad, pad + 5, pad + bw, pad + bh + 5], RADIUS, fill=140)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(11))
+    canvas.paste(Image.new("RGBA", canvas.size, (0, 0, 0, 255)), (0, 0), shadow)
+    b = bubble.convert("RGBA")
+    b.putalpha(mask)
+    canvas.alpha_composite(b, (pad, pad))
+    return Bubble(canvas, pad, bw, bh)
+
+
+def layout(bubbles: Sequence[Bubble]) -> tuple[list[int], list[int]]:
+    """Primera mitad abajo (crece hacia arriba), el resto arriba (crece hacia abajo)."""
+    n = len(bubbles)
+    bottom_n = (n + 1) // 2
+    tops, lefts = [], []
+    y = BOTTOM_EDGE
+    for i in range(bottom_n):
+        y -= bubbles[i].h
+        tops.append(y)
+        lefts.append(START_X + i * STEP_X)
+        y -= GAP
+    y = TOP_EDGE
+    for j, i in enumerate(range(bottom_n, n)):
+        tops.append(y)
+        lefts.append(START_X + j * STEP_X)
+        y += bubbles[i].h + GAP
+    return tops, lefts
+
+
+# ---------------- marca de agua ----------------
+@dataclass
+class WmPart:
+    tmpl: np.ndarray       # plantilla gris del @nombre (media resolución)
+    mask: np.ndarray       # píxeles del texto (dilatados)
+    w: int                 # tamaño del texto a resolución completa
+    h: int
+    ext: tuple[int, int, int, int]   # cuánto agrandar la caja: (izq, arriba, der, abajo) -> cubre el ícono
+
+
+def watermark_parts(video: str | Path, ref_time: float, box: tuple[int, int, int, int]) -> list[WmPart]:
+    """Toma la línea del @nombre dentro del rectángulo marcado como plantilla.
+    El texto es blanco y fijo; el ícono suele animarse de color, así que no se usa para buscar:
+    se cubre agrandando la caja alrededor del texto (hacia arriba y a ambos lados)."""
+    x0, y0, x1, y1 = box
+    x0, y0, x1, y1 = max(0, x0), max(0, y0), min(W, x1), min(H, y1)
+    ref = cv2.cvtColor(grab_frame(video, ref_time), cv2.COLOR_RGB2GRAY)
+    # Lo que se mantiene claro durante ~2 s alrededor del segundo elegido = superposición fija
+    times = [ref_time + d for d in np.linspace(-1.0, 1.0, 9) if ref_time + d >= 0]
+    frames = [cv2.cvtColor(grab_frame(video, t), cv2.COLOR_RGB2GRAY) for t in times]
+    candidates = [np.min(frames, axis=0)[y0:y1, x0:x1], ref[y0:y1, x0:x1]]
+
+    best = None
+    for roi in candidates:
+        bright = roi > 200
+        rows = _runs(bright.sum(axis=1) > 2, min_len=5)
+        for a, b in rows:
+            cols = np.where(bright[a:b].any(axis=0))[0]
+            if cols.size == 0:
+                continue
+            width = cols[-1] - cols[0]
+            # el @nombre es una línea ancha y baja
+            if width >= 60 and (b - a) <= 45 and (best is None or width > best[3] - best[2]):
+                best = (a, b, int(cols[0]), int(cols[-1]) + 1, roi)
+        if best:
+            break
+    if not best:
+        raise ValueError("En el rectángulo marcado no encontré el @nombre de la marca de agua. "
+                         "Elegí un segundo donde se vea bien y que el rectángulo lo cubra completo.")
+    a, b, c0, c1, _ = best
+    r0, r1 = max(0, a - 3), min(y1 - y0, b + 3)
+    c0, c1 = max(0, c0 - 3), min(x1 - x0, c1 + 3)
+    piece = ref[y0 + r0:y0 + r1, x0 + c0:x0 + c1]
+    s = WM_SEARCH_SCALE
+    t = cv2.resize(piece, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    m = cv2.dilate((t > 170).astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
+    # márgenes para cubrir el ícono: lo marcado alrededor del texto, simétrico a los costados
+    left, right = c0, (x1 - x0) - c1
+    side = max(left, right, 8)
+    ext = (side, max(r0, 8), side, max((y1 - y0) - r1, 8))
+    return [WmPart(t, m, piece.shape[1], piece.shape[0], ext)]
+
+
+def track_watermark(video: str | Path, duration: float, parts: list[WmPart],
+                    progress: ProgressFn = None) -> list[list[tuple[int, int, int, int]]]:
+    """Para cada cuadro, las cajas (x0,y0,x1,y1) a difuminar."""
+    rd = _frame_reader(video, duration, "gray")
+    total = max(1, int(duration * FPS))
+    s = WM_SEARCH_SCALE
+    raw_hits: list[list[tuple[float, int, int]]] = []   # por cuadro y parte: (puntaje, x, y)
+    n = 0
+    while True:
+        raw = rd.stdout.read(W * H)
+        if len(raw) < W * H:
+            break
+        f = np.frombuffer(raw, np.uint8).reshape(H, W)
+        small = cv2.resize(f, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+        row = []
+        for p in parts:
+            r = cv2.matchTemplate(small, p.tmpl, cv2.TM_CCOEFF_NORMED, mask=p.mask)
+            r = np.nan_to_num(r, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            _, mv, _, ml = cv2.minMaxLoc(r)
+            row.append((float(mv), int(ml[0] / s), int(ml[1] / s)))
+        raw_hits.append(row)
+        n += 1
+        if n % 15 == 0:
+            _progress(progress, 0.05 + 0.35 * n / total, "Buscando la marca de agua…")
+    rd.wait()
+
+    # Posiciones "ancla": donde la marca aparece estable (mismo lugar >= WM_STABLE cuadros)
+    # o con similitud muy alta. Un cuadro cuenta como detección si su mejor coincidencia cae
+    # sobre un ancla con similitud razonable: así se toleran fondos claros o con textura.
+    hits: list[list[Optional[tuple[int, int, int, int]]]] = []
+    anchors_per_part = []
+    for pi, p in enumerate(parts):
+        pts = [(sc, x, y) for row in raw_hits for (sc, x, y) in [row[pi]] if sc >= WM_ANCHOR_MIN]
+        anchors: list[tuple[int, int]] = []
+        for sc, x, y in pts:
+            if any(abs(x - ax) <= 6 and abs(y - ay) <= 6 for ax, ay in anchors):
+                continue
+            same = sum(1 for sc2, x2, y2 in pts if abs(x2 - x) <= 6 and abs(y2 - y) <= 6)
+            strong = sum(1 for sc2, x2, y2 in pts if sc2 >= WM_THRESHOLD and abs(x2 - x) <= 6 and abs(y2 - y) <= 6)
+            if same >= WM_STABLE or strong >= 3:
+                anchors.append((x, y))
+        anchors_per_part.append(anchors)
+    for row in raw_hits:
+        out_row: list[Optional[tuple[int, int, int, int]]] = []
+        for pi, p in enumerate(parts):
+            sc, x, y = row[pi]
+            ok = sc >= WM_ACCEPT and any(abs(x - ax) <= 6 and abs(y - ay) <= 6 for ax, ay in anchors_per_part[pi])
+            if ok:
+                el, eu, er, ed = p.ext
+                out_row.append((max(0, x - el), max(0, y - eu), min(W, x + p.w + er), min(H, y + p.h + ed)))
+            else:
+                out_row.append(None)
+        hits.append(out_row)
+
+    nfr = len(hits)
+    out: list[list[tuple[int, int, int, int]]] = [[] for _ in range(nfr)]
+    for pi in range(len(parts)):
+        found = [i for i in range(nfr) if hits[i][pi] is not None]
+        if not found:
+            continue
+        found_arr = np.array(found)
+        for i in range(nfr):
+            if hits[i][pi] is not None:
+                boxes = {hits[i][pi]}
+            else:
+                k = int(np.abs(found_arr - i).min())
+                if k > WM_MAX_GAP:
+                    continue
+                boxes = set()
+                # posiciones a ambos lados del hueco (cubre cambios de lugar y fundidos)
+                prev = found_arr[found_arr < i]
+                nxt = found_arr[found_arr > i]
+                if prev.size and i - prev[-1] <= max(WM_HOLD, WM_MAX_GAP):
+                    boxes.add(hits[prev[-1]][pi])
+                if nxt.size and nxt[0] - i <= max(WM_HOLD, WM_MAX_GAP):
+                    boxes.add(hits[nxt[0]][pi])
+            for b in boxes:
+                out[i].append(b)
+        # ampliar en el tiempo para cubrir fundidos
+        for i in found:
+            for k in range(1, WM_HOLD + 1):
+                for j in (i - k, i + k):
+                    if 0 <= j < nfr and hits[i][pi] not in out[j]:
+                        out[j].append(hits[i][pi])
+    return out
+
+
+def blur_box(frame_bgr: np.ndarray, box: tuple[int, int, int, int], margin: int = 10) -> None:
+    x0, y0, x1, y1 = box
+    m = margin + 8
+    X0, Y0, X1, Y1 = max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)
+    if X1 <= X0 or Y1 <= Y0:
+        return
+    roi = frame_bgr[Y0:Y1, X0:X1].astype(np.float32)
+    small = cv2.resize(roi, (max(1, (X1 - X0) // 10), max(1, (Y1 - Y0) // 10)), interpolation=cv2.INTER_AREA)
+    blurred = cv2.GaussianBlur(cv2.resize(small, (X1 - X0, Y1 - Y0), interpolation=cv2.INTER_LINEAR), (0, 0), 6)
+    mask = np.zeros((Y1 - Y0, X1 - X0), np.float32)
+    cv2.rectangle(mask, (max(0, x0 - margin) - X0, max(0, y0 - margin) - Y0),
+                  (min(W, x1 + margin) - X0, min(H, y1 + margin) - Y0), 1.0, -1)
+    mask = cv2.GaussianBlur(mask, (0, 0), 4)[..., None]
+    frame_bgr[Y0:Y1, X0:X1] = (blurred * mask + roi * (1 - mask)).astype(np.uint8)
+
+
+def suggest_watermark_box(video: str | Path, t: float) -> Optional[tuple[int, int, int, int]]:
+    """Propone un rectángulo para la marca de agua: una línea de texto clara y fija (@nombre),
+    más el espacio de arriba donde suele ir el ícono. Devuelve None si no encuentra nada."""
+    times = [t + d for d in np.linspace(-1.0, 1.0, 9) if t + d >= 0]
+    frames = [cv2.cvtColor(grab_frame(video, x), cv2.COLOR_RGB2GRAY) for x in times]
+    mn = np.min(frames, axis=0)
+    bright = (mn > 200).astype(np.uint8) * 255
+    joined = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3)))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(joined)
+    best = None
+    for i in range(1, n):
+        x, y, w, h, area = stats[i]
+        if 80 <= w <= 420 and 10 <= h <= 40 and w / h >= 4 and 40 < y < H - 40:
+            fill = area / (w * h)
+            if fill > 0.25 and (best is None or w > best[2]):
+                best = (int(x), int(y), int(w), int(h))
+    if not best:
+        return None
+    x, y, w, h = best
+    return (max(0, x - 12), max(0, y - 75), min(W, x + w + 12), min(H, y + h + 10))
+
+
+def preview(video: str | Path, t: float, bubbles: Sequence[Bubble],
+            wm_box: Optional[tuple[int, int, int, int]] = None) -> Image.Image:
+    """Cuadro del segundo t con todos los comentarios ya ubicados y la zona de blur marcada."""
+    frame = Image.fromarray(grab_frame(video, t)).convert("RGBA")
+    if wm_box:
+        ov = Image.new("RGBA", frame.size, (0, 0, 0, 0))
+        ImageDraw.Draw(ov).rectangle(wm_box, fill=(255, 60, 60, 70), outline=(255, 60, 60, 255), width=4)
+        frame.alpha_composite(ov)
+    if bubbles:
+        tops, lefts = layout(bubbles)
+        for k, bub in enumerate(bubbles):
+            frame.alpha_composite(bub.image, (lefts[k] - bub.pad, tops[k] - bub.pad))
+    return frame.convert("RGB")
+
+
+# ---------------- audio ----------------
+def _pop() -> np.ndarray:
+    n = int(SR * 0.12)
+    t = np.arange(n) / SR
+    freq = 520 + 900 * np.exp(-t * 40)
+    phase = 2 * np.pi * np.cumsum(freq) / SR
+    env = np.minimum(1, t / 0.003) * np.exp(-t * 38)
+    click = np.random.default_rng(0).normal(0, 1, n) * np.exp(-t * 400) * 0.25
+    return (np.sin(phase) + click) * env
+
+
+def _mixed_audio(video: str | Path, duration: float, starts: Sequence[float], out_wav: Path) -> None:
+    total = int(np.ceil(duration * SR))
+    mix = np.zeros((total, 2), dtype=np.float32)
+    if has_audio(video):
+        raw = subprocess.run([FFMPEG, "-v", "error", "-i", str(video), "-t", f"{duration:.3f}", "-vn",
+                              "-f", "f32le", "-ac", "2", "-ar", str(SR), "-"], capture_output=True).stdout
+        orig = np.frombuffer(raw[: len(raw) // 8 * 8], dtype=np.float32).reshape(-1, 2)
+        mix[: min(total, len(orig))] = orig[:total]
+    pop = _pop()
+    for s in starts:
+        a = int(s * SR)
+        b = min(total, a + len(pop))
+        if a < total:
+            mix[a:b] += (pop[: b - a] * POP_GAIN)[:, None]
+    peak = float(np.abs(mix).max()) if mix.size else 0.0
+    if peak > 0.98:
+        mix *= 0.98 / peak
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(SR)
+        wf.writeframes((mix * 32767).astype(np.int16).tobytes())
+
+
+# ---------------- render ----------------
+def _ease_out_back(x: float) -> float:
+    c1, c3 = 1.70158, 2.70158
+    return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2
+
+
+def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out: str | Path,
+           trim_end: Optional[float] = None,
+           wm_box: Optional[tuple[int, int, int, int]] = None, wm_ref_time: float = 0.0,
+           progress: ProgressFn = None) -> dict:
+    """Genera el reel. Devuelve un resumen con tiempos y detecciones."""
+    out = Path(out)
+    work = out.parent
+    duration = probe_duration(video)
+    if trim_end:
+        duration = min(duration, float(trim_end))
+    if not comments:
+        raise ValueError("Falta al menos una captura de comentario.")
+
+    _progress(progress, 0.01, "Preparando comentarios…")
+    bubbles = [make_bubble(c) for c in comments]
+    n = len(bubbles)
+    slot = duration / n
+    starts = [i * slot for i in range(n)]
+    tops, lefts = layout(bubbles)
+
+    wm_frames = None
+    if wm_box:
+        parts = watermark_parts(video, wm_ref_time, wm_box)
+        wm_frames = track_watermark(video, duration, parts, progress)
+
+    _progress(progress, 0.42, "Mezclando audio…")
+    wav = work / (out.stem + "_audio.wav")
+    _mixed_audio(video, duration, starts, wav)
+
+    reader = _frame_reader(video, duration, "bgr24")
+    writer = subprocess.Popen(
+        [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
+         "-i", "-", "-i", str(wav), "-map", "0:v", "-map", "1:a",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)],
+        stdin=subprocess.PIPE)
+    total = max(1, int(duration * FPS))
+    i = 0
+    blurred_frames = 0
+    while True:
+        raw = reader.stdout.read(W * H * 3)
+        if len(raw) < W * H * 3:
+            break
+        t = i / FPS
+        fb = np.frombuffer(raw, np.uint8).reshape(H, W, 3).copy()
+        if wm_frames is not None and i < len(wm_frames) and wm_frames[i]:
+            blurred_frames += 1
+            for b in wm_frames[i]:
+                blur_box(fb, b)
+        frame = Image.fromarray(cv2.cvtColor(fb, cv2.COLOR_BGR2RGB)).convert("RGBA")
+        for k in range(n):
+            if t < starts[k]:
+                break
+            bub = bubbles[k]
+            p = min(1.0, (t - starts[k]) / ANIM)
+            c = bub.image
+            sc = 0.8 + 0.2 * _ease_out_back(p)
+            if sc != 1.0:
+                c = c.resize((max(1, round(c.width * sc)), max(1, round(c.height * sc))), Image.BILINEAR)
+            if p < 1.0:
+                a = np.array(c)
+                a[..., 3] = (a[..., 3] * min(1.0, p * 1.6)).astype(np.uint8)
+                c = Image.fromarray(a)
+            cx, cy = lefts[k] + bub.w // 2, tops[k] + bub.h // 2
+            frame.alpha_composite(c, (cx - c.width // 2, cy - c.height // 2))
+        writer.stdin.write(frame.convert("RGB").tobytes())
+        i += 1
+        if i % 15 == 0:
+            _progress(progress, 0.45 + 0.54 * i / total, "Armando el video…")
+    writer.stdin.close()
+    writer.wait()
+    reader.wait()
+    wav.unlink(missing_ok=True)
+    if writer.returncode != 0 or not out.exists():
+        raise RuntimeError("ffmpeg no pudo generar el video.")
+    _progress(progress, 1.0, "¡Listo!")
+    return {"duracion": round(duration, 2), "comentarios": n, "cada": round(slot, 2),
+            "inicios": [round(s, 2) for s in starts], "cuadros": i,
+            "cuadros_con_blur": blurred_frames if wm_frames is not None else None}

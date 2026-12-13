@@ -81,6 +81,21 @@ def _is_text(f: dict) -> bool:
     return f["mimeType"] == "text/plain" or f["name"].lower().endswith(".txt")
 
 
+DEFAULT_TITLE = os.environ.get("TITULO_DEFAULT", "Mirá los comentarios 👇")
+
+
+def split_title(name: str) -> tuple[str, str]:
+    """'gym - pov: tu amigo que sabe 😂 corte 12' -> ('gym', 'pov: tu amigo que sabe 😂').
+    Lo que va después del primer ' - ' es el título que aparece arriba del video."""
+    base, _, title = name.partition(" - ")
+    title = re.sub(r"\s*\bcorte\s*\d+(?:[.,]\d+)?\b", "", title, flags=re.IGNORECASE).strip()
+    return base.strip(), " ".join(title.split())
+
+
+def _is_title_file(f: dict) -> bool:
+    return _is_text(f) and Path(f["name"]).stem.strip().lower() in ("titulo", "título")
+
+
 def _clean(name: str) -> str:
     return re.sub(r"[^\w .-]", "", name).strip() or "video"
 
@@ -101,6 +116,7 @@ class Batch:
     items: list[tuple[dict, str]]   # (archivo o carpeta, carpeta padre) a mover a procesados
     trim_text: str             # texto donde buscar "corte N"
     caption_file: dict | None = None   # .txt con descripción escrita a mano (opcional)
+    title: str = ""            # cartel de arriba (gancho); vacío = DEFAULT_TITLE
 
 
 def folders(drive: Drive, root: str) -> dict[str, str]:
@@ -135,9 +151,13 @@ def find_batches(drive: Drive, f: dict[str, str]) -> tuple[list[Batch], list[str
         if not ok:
             notes.append(f"carpeta subiéndose ({age} s desde el último archivo)")
             continue
-        txts = [x for x in kids if _is_text(x)]
-        ready.append(Batch(_clean(sub["name"]), vids[0], imgs, [(sub, f["videos"])],
-                           f"{sub['name']} {vids[0]['name']}", txts[0] if txts else None))
+        txts = [x for x in kids if _is_text(x) and not _is_title_file(x)]
+        tfile = next((x for x in kids if _is_title_file(x)), None)
+        base, title = split_title(sub["name"])
+        if tfile:
+            title = " ".join(drive.download_text(tfile["id"]).split()) or title
+        ready.append(Batch(_clean(base), vids[0], imgs, [(sub, f["videos"])],
+                           f"{sub['name']} {vids[0]['name']}", txts[0] if txts else None, title))
 
     # 1) video suelto + capturas sueltas
     vids = sorted([x for x in top if _is_video(x)], key=_ts)
@@ -148,9 +168,14 @@ def find_batches(drive: Drive, f: dict[str, str]) -> tuple[list[Batch], list[str
         ok, age = _settled(vids + imgs)
         if ok:
             v = vids[0]
-            ready.append(Batch(_clean(Path(v["name"]).stem), v, imgs,
+            base, title = split_title(Path(v["name"]).stem)
+            caps = [t for t in txts if not _is_title_file(t[0])]
+            tfile = next((t[0] for t in txts if _is_title_file(t[0])), None)
+            if tfile:
+                title = " ".join(drive.download_text(tfile["id"]).split()) or title
+            ready.append(Batch(_clean(base), v, imgs,
                                [(v, f["videos"])] + [(i, f["fotos"]) for i in imgs] + txts, v["name"],
-                               txts[0][0] if txts else None))
+                               caps[0][0] if caps else None, title))
         else:
             notes.append(f"lote suelto subiéndose ({age} s desde el último archivo)")
     elif vids or imgs:
@@ -211,7 +236,10 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
                 last[0] = v
                 print(f"  {int(v * 100):3d}% {txt}", flush=True)
 
-        info = E.render(vpath, ipaths, out, trim_end=trim, progress=prog)
+        title = b.title or DEFAULT_TITLE
+        info = E.render(vpath, ipaths, out, trim_end=trim, progress=prog, title=title)
+        if info.get("titulo"):
+            print(f"Título arriba: «{info['titulo']}» (hasta el segundo {info['titulo_hasta']})", flush=True)
         marca = info.get("cuadros_con_marca_ig") or 0
         print(f"Marca de agua de Instagram detectada y difuminada en {marca}/{info['cuadros']} cuadros", flush=True)
         flag = ("" if marca > 0 else " - REVISAR marca") + (" - REVISAR calidad" if low_quality else "")
@@ -229,7 +257,7 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
             cap = drive.download_text(b.caption_file["id"]).strip()
         else:
             import caption as C
-            cap, _ = C.caption_for_images(ipaths, seed=b.label)
+            cap, _ = C.caption_for_images(ipaths, seed=b.label, hook=b.title or None)
         drive.upload_text(cap, f["videos finales"], f"{final}.txt")
 
     _archive(drive, f, b, f"{stamp} - {b.label}")
@@ -237,6 +265,9 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
         try:
             arch = next(x for x in drive.list_children(f["procesados"]) if x["name"] == f"{stamp} - {b.label}")
             drive.upload(preview_path, arch["id"], "vista previa.jpg", "image/jpeg")
+            # el título queda guardado con el lote, así una reedición lo conserva
+            if b.title and not any(_is_title_file(x) for x in drive.list_children(arch["id"])):
+                drive.upload_text(b.title, arch["id"], "titulo.txt")
         except Exception:
             traceback.print_exc()
 

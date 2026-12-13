@@ -79,9 +79,12 @@ def _score(t: str) -> float:
     return letters * (1.0 if 2 <= n <= 8 else 0.7 if n == 1 else 0.5)
 
 
-def build_caption(comments: list[str], seed: str = "") -> str:
+def build_caption(comments: list[str], seed: str = "", hook: str | None = None) -> str:
+    """hook: si viene el título del video, encabeza la descripción tal cual (sin comillas)."""
+    own = bool(hook)
     good = [c for c in comments if _score(c) > 0]
-    hook = max(good, key=_score) if good else ""
+    if not own:
+        hook = max(good, key=_score) if good else ""
     h = int(hashlib.md5((seed or hook or "x").encode()).hexdigest(), 16)
     closer = CLOSERS[h % len(CLOSERS)]
 
@@ -95,18 +98,20 @@ def build_caption(comments: list[str], seed: str = "") -> str:
     tags = BASE_TAGS[:2] + topic_tags + BASE_TAGS[2:]
 
     lines = []
-    if hook:
+    if own:
+        lines.append(hook)
+    elif hook:
         lines.append(f"“{hook}” 😂")
     lines.append(closer)
     lines += ["", "👇 Mirá abajo, ahí está lo bueno", "", " ".join(tags)]
     return "\n".join(lines)
 
 
-def caption_for_images(images: list[str | Path], seed: str = "") -> tuple[str, list[str]]:
+def caption_for_images(images: list[str | Path], seed: str = "", hook: str | None = None) -> tuple[str, list[str]]:
     texts = []
     for p in images:
         try:
             texts.append(ocr_comment(p))
         except Exception:
             texts.append("")
-    return build_caption(texts, seed), texts
+    return build_caption(texts, seed, hook), texts

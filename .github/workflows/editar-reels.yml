@@ -62,7 +62,7 @@ jobs:
         if: steps.check.outputs.pending == 'true'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-spa > /dev/null
+          sudo apt-get install -y -qq tesseract-ocr tesseract-ocr-spa fonts-noto-color-emoji > /dev/null
           pip install -r requirements.txt
 
       - name: Editar, subir y publicar

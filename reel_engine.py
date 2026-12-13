@@ -21,7 +21,7 @@ from typing import Callable, Optional, Sequence
 import cv2
 import imageio_ffmpeg
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, features
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -230,6 +230,153 @@ def layout(bubbles: Sequence[Bubble]) -> tuple[list[int], list[int]]:
         lefts.append(START_X + j * STEP_X)
         y += bubbles[i].h + GAP
     return tops, lefts
+
+
+# ---------------- título de arriba (gancho) ----------------
+FONT_DIR = Path(__file__).resolve().parent / "fonts"
+TITLE_FONT = FONT_DIR / "Montserrat.ttf"
+EMOJI_FONTS = [FONT_DIR / "NotoColorEmoji.ttf", Path("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf")]
+TITLE_SECONDS = 4.0          # cuánto dura en pantalla (o hasta que aparecen los comentarios de arriba)
+TITLE_Y = 0.10               # borde superior del título (fracción de la altura), debajo de la barra de Instagram
+TITLE_SIZE = px(44)
+TITLE_MIN_SIZE = px(30)
+TITLE_MAX_W = int(W * 0.82)
+TITLE_MAX_LINES = 3
+TITLE_FADE = 0.3
+_EMOJI_CHAR = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\u2300-\u23FF"
+                         "\uFE0F\u200D\u20E3\U0001F1E6-\U0001F1FF\U000E0020-\U000E007F]")
+
+
+def _layout_engine():
+    return ImageFont.Layout.RAQM if features.check("raqm") else ImageFont.Layout.BASIC
+
+
+def _title_font(size: int) -> ImageFont.FreeTypeFont:
+    f = ImageFont.truetype(str(TITLE_FONT), size, layout_engine=_layout_engine())
+    try:
+        f.set_variation_by_name("ExtraBold")
+    except Exception:
+        pass
+    return f
+
+
+def _emoji_font() -> Optional[ImageFont.FreeTypeFont]:
+    for p in EMOJI_FONTS:
+        if p.exists():
+            try:
+                return ImageFont.truetype(str(p), 109, layout_engine=_layout_engine())   # tamaño fijo del font de color
+            except Exception:
+                pass
+    return None
+
+
+def _segments(text: str) -> list[tuple[str, bool]]:
+    """Parte el texto en tramos de texto normal y de emojis."""
+    out: list[tuple[str, bool]] = []
+    for ch in text:
+        e = bool(_EMOJI_CHAR.match(ch))
+        if out and out[-1][1] == e:
+            out[-1] = (out[-1][0] + ch, e)
+        else:
+            out.append((ch, e))
+    return out
+
+
+_EMOJI_CACHE: dict = {}
+
+
+def _emoji_img(seg: str, efont, size: int) -> Image.Image:
+    """Emojis de color renderizados a 109 px (único tamaño del font) y escalados al tamaño del texto."""
+    key = (seg, size)
+    if key not in _EMOJI_CACHE:
+        ew = max(1, int(efont.getlength(seg)))
+        big = Image.new("RGBA", (ew + 16, 150), (0, 0, 0, 0))
+        ImageDraw.Draw(big).text((8, 8), seg, font=efont, embedded_color=True)
+        bb = big.getbbox() or (0, 0, big.width, big.height)
+        big = big.crop((bb[0], 0, bb[2], 150))
+        sc = size * 1.1 / 128
+        _EMOJI_CACHE[key] = big.resize((max(1, round(big.width * sc)), max(1, round(big.height * sc))), Image.LANCZOS)
+    return _EMOJI_CACHE[key]
+
+
+def _seg_width(seg: str, emoji: bool, font, efont, size: int) -> float:
+    if not emoji:
+        return font.getlength(seg)
+    if efont is None:
+        return 0.0
+    return _emoji_img(seg, efont, size).width + size * 0.06
+
+
+def _line_width(line: str, font, efont, size: int) -> float:
+    return sum(_seg_width(t, e, font, efont, size) for t, e in _segments(line))
+
+
+def _wrap(text: str, font, efont, size: int) -> list[str]:
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        cand = f"{cur} {word}".strip()
+        only_emoji = all(e for _, e in _segments(word))
+        limit = W * 0.9 if only_emoji else TITLE_MAX_W        # un emoji suelto no baja solo a otra línea
+        if cur and _line_width(cand, font, efont, size) > limit:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = cand
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def make_title(text: str) -> Optional[Bubble]:
+    """Cartel blanco con letra negra gruesa, centrado arriba (estilo de las cuentas de humor que más rinden)."""
+    text = " ".join((text or "").split())
+    if not text:
+        return None
+    efont = _emoji_font()
+    if efont is None:
+        text = "".join(t for t, e in _segments(text) if not e).strip() or text
+    size = TITLE_SIZE
+    while True:
+        font = _title_font(size)
+        lines = _wrap(text, font, efont, size)
+        if (len(lines) <= TITLE_MAX_LINES and all(_line_width(l, font, efont, size) <= TITLE_MAX_W for l in lines)) \
+                or size <= TITLE_MIN_SIZE:
+            break
+        size = max(TITLE_MIN_SIZE, int(size * 0.9))
+    asc, desc = font.getmetrics()
+    line_h = int((asc + desc) * 1.08)
+    widths = [int(_line_width(l, font, efont, size)) + 2 for l in lines]
+    pad_x, pad_y = px(28), px(18)
+    bw = min(W - px(20), max(widths) + 2 * pad_x)
+    bh = line_h * len(lines) + 2 * pad_y
+    box = Image.new("RGBA", (bw, bh), (255, 255, 255, 255))
+    d = ImageDraw.Draw(box)
+    esz = int(size * 1.1)
+    for li, (line, lw) in enumerate(zip(lines, widths)):
+        x = (bw - lw) / 2
+        y = pad_y + li * line_h
+        for seg, emoji in _segments(line):
+            if not emoji:
+                d.text((x, y), seg, font=font, fill=(17, 17, 17, 255))
+                x += font.getlength(seg)
+            elif efont is not None:
+                small = _emoji_img(seg, efont, size)
+                ey = y + (asc - esz) * 0.55 + px(2)
+                box.alpha_composite(small, (int(x + size * 0.03), int(max(0, ey))))
+                x += _seg_width(seg, True, font, efont, size)
+    mask = Image.new("L", (bw, bh), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, bw - 1, bh - 1], px(22), fill=255)
+    pad = px(28)
+    canvas = Image.new("RGBA", (bw + 2 * pad, bh + 2 * pad), (0, 0, 0, 0))
+    shadow = Image.new("L", canvas.size, 0)
+    ImageDraw.Draw(shadow).rounded_rectangle([pad, pad + px(5), pad + bw, pad + bh + px(5)], px(22), fill=150)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(px(11)))
+    canvas.paste(Image.new("RGBA", canvas.size, (0, 0, 0, 255)), (0, 0), shadow)
+    a = np.array(box)
+    a[..., 3] = np.minimum(a[..., 3], np.array(mask))
+    canvas.alpha_composite(Image.fromarray(a), (pad, pad))
+    return Bubble(canvas, pad, bw, bh)
 
 
 # ---------------- marca de agua ----------------
@@ -594,11 +741,11 @@ def contact_sheet(video: str | Path, out_jpg: str | Path, times: Sequence[float]
 def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out: str | Path,
            trim_end: Optional[float] = None,
            wm_box: Optional[tuple[int, int, int, int]] = None, wm_ref_time: float = 0.0,
-           progress: ProgressFn = None, ig_sectors: bool = True) -> dict:
+           progress: ProgressFn = None, ig_sectors: bool = True, title: str = "") -> dict:
     """Genera el reel. Devuelve un resumen con tiempos y detecciones.
     ig_sectors=True detecta el ícono de Instagram en sus dos sectores fijos y difumina el sector completo
-    (ícono + @nombre + canción) mientras la marca está ahí."""
-    """Genera el reel. Devuelve un resumen con tiempos y detecciones."""
+    (ícono + @nombre + canción) mientras la marca está ahí.
+    title: cartel arriba al comienzo (gancho); dura TITLE_SECONDS o hasta que aparecen los comentarios de arriba."""
     out = Path(out)
     work = out.parent
     duration = probe_duration(video)
@@ -613,6 +760,10 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
     slot = duration / n
     starts = [i * slot for i in range(n)]
     tops, lefts = layout(bubbles)
+    tbub = make_title(title)
+    bottom_n = (n + 1) // 2
+    title_end = min(TITLE_SECONDS, (starts[bottom_n] - 0.15) if n > bottom_n else duration)
+    title_xy = ((W - tbub.w) // 2 - tbub.pad, int(H * TITLE_Y) - tbub.pad) if tbub else (0, 0)
 
     sector_frames = track_ig_sectors(video, duration, progress) if ig_sectors else None
     wm_frames = None
@@ -651,6 +802,14 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
             for b in wm_frames[i]:
                 blur_box(fb, b)
         frame = Image.fromarray(cv2.cvtColor(fb, cv2.COLOR_BGR2RGB)).convert("RGBA")
+        if tbub is not None and t < title_end:
+            c = tbub.image
+            fade = (title_end - t) / TITLE_FADE
+            if fade < 1.0:
+                a = np.array(c)
+                a[..., 3] = (a[..., 3] * max(0.0, fade)).astype(np.uint8)
+                c = Image.fromarray(a)
+            frame.alpha_composite(c, title_xy)
         for k in range(n):
             if t < starts[k]:
                 break
@@ -680,4 +839,5 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
     return {"duracion": round(duration, 2), "comentarios": n, "cada": round(slot, 2),
             "inicios": [round(s, 2) for s in starts], "cuadros": i,
             "cuadros_con_blur": blurred_frames if wm_frames is not None else None,
-            "cuadros_con_marca_ig": sector_hits if sector_frames is not None else None}
+            "cuadros_con_marca_ig": sector_hits if sector_frames is not None else None,
+            "titulo": title if tbub else "", "titulo_hasta": round(title_end, 2) if tbub else 0}

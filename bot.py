@@ -336,7 +336,12 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
         print("Instagram todavía no está conectado: no se publica.", flush=True)
         return
     pub = drive.find_or_create_folder(f["videos finales"], "publicados")
-    for item in publish_queue(drive, f):
+    queue = publish_queue(drive, f)
+    pick = os.environ.get("PUBLISH_PICK", "").strip().lower()
+    if pick:
+        queue = [x for x in queue if pick in x["name"].lower()]
+        print(f"Elegido a mano: {len(queue)} reel(s) que contienen «{pick}»", flush=True)
+    for item in queue:
         stem = item["name"][:-4]
         siblings = {x["name"]: x for x in drive.list_children(f["videos finales"])}
         txt = siblings.get(f"{stem}.txt")

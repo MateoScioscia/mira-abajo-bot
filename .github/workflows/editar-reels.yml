@@ -14,6 +14,10 @@ on:
         description: "Publicación de PRUEBA (publica el próximo reel pero lo deja en la cola)"
         type: boolean
         default: false
+      archivo:
+        description: "Opcional: parte del nombre del reel a publicar (si no, el más viejo de la cola)"
+        type: string
+        default: ""
 
 concurrency:
   group: mira-abajo-bot
@@ -36,6 +40,7 @@ jobs:
       META_USER_TOKEN: ${{ secrets.META_USER_TOKEN }}
       PUBLISH_NOW: ${{ inputs.publicar_ya }}
       PUBLISH_TEST: ${{ inputs.prueba }}
+      PUBLISH_PICK: ${{ inputs.archivo }}
     steps:
       - uses: actions/checkout@v4
 

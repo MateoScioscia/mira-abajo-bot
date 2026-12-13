@@ -81,9 +81,6 @@ def _is_text(f: dict) -> bool:
     return f["mimeType"] == "text/plain" or f["name"].lower().endswith(".txt")
 
 
-DEFAULT_TITLE = os.environ.get("TITULO_DEFAULT", "Mirá los comentarios 👇")
-
-
 def split_title(name: str) -> tuple[str, str]:
     """'gym - pov: tu amigo que sabe 😂 corte 12' -> ('gym', 'pov: tu amigo que sabe 😂').
     Lo que va después del primer ' - ' es el título que aparece arriba del video."""
@@ -116,7 +113,7 @@ class Batch:
     items: list[tuple[dict, str]]   # (archivo o carpeta, carpeta padre) a mover a procesados
     trim_text: str             # texto donde buscar "corte N"
     caption_file: dict | None = None   # .txt con descripción escrita a mano (opcional)
-    title: str = ""            # cartel de arriba (gancho); vacío = DEFAULT_TITLE
+    title: str = ""            # cartel de arriba escrito a mano (opcional); vacío = automático
 
 
 def folders(drive: Drive, root: str) -> dict[str, str]:
@@ -236,7 +233,16 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
                 last[0] = v
                 print(f"  {int(v * 100):3d}% {txt}", flush=True)
 
-        title = b.title or DEFAULT_TITLE
+        # título de arriba: automático a partir de los comentarios (o el que venga en el nombre de la carpeta)
+        import caption as C
+        import title_ai as T
+        texts = []
+        for p in ipaths:
+            try:
+                texts.append(C.ocr_comment(p))
+            except Exception:
+                texts.append("")
+        title = b.title or T.auto_title(texts, seed=b.label, log=lambda m: print(m, flush=True))
         info = E.render(vpath, ipaths, out, trim_end=trim, progress=prog, title=title)
         if info.get("titulo"):
             print(f"Título arriba: «{info['titulo']}» (hasta el segundo {info['titulo_hasta']})", flush=True)
@@ -256,8 +262,7 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
         if b.caption_file:
             cap = drive.download_text(b.caption_file["id"]).strip()
         else:
-            import caption as C
-            cap, _ = C.caption_for_images(ipaths, seed=b.label, hook=b.title or None)
+            cap = C.build_caption(texts, seed=b.label, hook=title)
         drive.upload_text(cap, f["videos finales"], f"{final}.txt")
 
     _archive(drive, f, b, f"{stamp} - {b.label}")

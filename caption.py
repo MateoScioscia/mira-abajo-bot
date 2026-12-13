@@ -99,7 +99,9 @@ def build_caption(comments: list[str], seed: str = "", hook: str | None = None) 
 
     lines = []
     if own:
-        lines.append(hook)
+        lines.append(hook)                                 # el título del video
+        if good:
+            lines.append(f"“{max(good, key=_score)}” 😂")   # + el mejor comentario
     elif hook:
         lines.append(f"“{hook}” 😂")
     lines.append(closer)

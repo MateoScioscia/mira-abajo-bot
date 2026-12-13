@@ -304,6 +304,30 @@ def quality_problems(path: Path) -> list[str]:
     return probs
 
 
+def _caption_from_processed(drive: Drive, f: dict[str, str], stem: str) -> str:
+    """Para reels hechos sin .txt: busca sus capturas en 'procesados' y arma la descripción."""
+    default = "👇 Mirá abajo, ahí está lo bueno\n\n#humor #comentarios #viral #parati #argentina"
+    m = re.match(r"Mira Abajo (\d{4}-\d{2}-\d{2} \d{4}) - (.+)$", stem)
+    if not m:
+        return default
+    folder = next((x for x in drive.list_children(f["procesados"])
+                   if x["mimeType"] == FOLDER and x["name"] == f"{m.group(1)} - {m.group(2)}"), None)
+    if not folder:
+        return default
+    imgs = sorted([x for x in drive.list_children(folder["id"]) if _is_image(x)], key=lambda x: _natural(x["name"]))
+    if not imgs:
+        return default
+    import caption as C
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = []
+        for k, img in enumerate(imgs):
+            p = Path(tmp) / f"c{k:02d}{Path(img['name']).suffix.lower() or '.png'}"
+            drive.download(img["id"], p)
+            paths.append(p)
+        cap, _ = C.caption_for_images(paths, seed=m.group(2))
+    return cap
+
+
 def publish_one(drive: Drive, f: dict[str, str], root: str) -> None:
     cfg = IG.load_credentials(drive, root)
     if not cfg:
@@ -313,7 +337,11 @@ def publish_one(drive: Drive, f: dict[str, str], root: str) -> None:
     stem = item["name"][:-4]
     siblings = {x["name"]: x for x in drive.list_children(f["videos finales"])}
     txt = siblings.get(f"{stem}.txt")
-    cap = drive.download_text(txt["id"]).strip() if txt else "👇 Mirá abajo, ahí está lo bueno\n\n#humor #comentarios #argentina"
+    if txt:
+        cap = drive.download_text(txt["id"]).strip()
+    else:
+        cap = _caption_from_processed(drive, f, stem)
+        txt = {"id": drive.upload_text(cap, f["videos finales"], f"{stem}.txt"), "name": f"{stem}.txt"}
     pub = drive.find_or_create_folder(f["videos finales"], "publicados")
     with tempfile.TemporaryDirectory() as tmp:
         p = Path(tmp) / "reel.mp4"
@@ -359,6 +387,14 @@ def main() -> int:
     root = os.environ["DRIVE_ROOT_ID"].strip()
     f = folders(drive, root)
     force = os.environ.get("PUBLISH_NOW", "").lower() in ("1", "true", "yes")
+    # Primera conexión con Meta: apenas están los secretos, se canjea el token y se guarda (no vence).
+    if all(os.environ.get(k, "").strip() for k in ("META_APP_ID", "META_APP_SECRET", "META_USER_TOKEN")) and \
+            not any(x["name"] == IG.CONFIG_NAME for x in drive.list_children(root)):
+        try:
+            cfg = IG.load_credentials(drive, root)
+            print(f"Instagram conectado: @{cfg.get('username')} (página {cfg.get('page_name')})", flush=True)
+        except Exception as e:
+            print(f"No se pudo conectar con Instagram: {e}", flush=True)
     batches, notes = find_batches(drive, f)
     due, why = publish_due(drive, f, force, root)
     if check_only:

@@ -15,7 +15,12 @@ En 5–15 minutos aparece el reel terminado en **videos finales**. Los originale
 Reglas:
 - Las capturas aparecen en el orden de su nombre de archivo (IMG_2506, IMG_2507…).
 - Para cortar el final (propaganda, cierre de la cuenta), poné en el nombre del video o de su carpeta `corte 8` → se corta en el segundo 8.
-- La marca de agua de la cuenta dueña se difumina siempre. Si no la encuentra, el archivo final termina en `REVISAR marca`.
+- La marca de agua de Instagram (ícono + @nombre + canción) se difumina siempre: el robot detecta el ícono en sus dos
+  sectores fijos (arriba a la derecha / medio a la izquierda) y tapa el sector completo mientras la marca está ahí.
+  Si no la encuentra en ningún momento, el archivo final termina en `REVISAR marca`.
+- La placa de cierre que Instagram agrega al final de los videos descargados (logo grande + @nombre) se corta sola.
+- Junto a los originales en **procesados** queda una `vista previa.jpg` con cuadros del reel final.
+- Para volver a editar un lote: **Run workflow** con *reeditar* = parte del nombre de su carpeta en procesados.
 - Si algo falla, aparece un archivo `ERROR ….txt` en **videos finales** con el motivo.
 - Solo se usan videos con el permiso del dueño.
 

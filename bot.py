@@ -70,6 +70,8 @@ def _is_video(f: dict) -> bool:
 
 
 def _is_image(f: dict) -> bool:
+    if f["name"].lower().startswith("vista previa"):     # imagen de control que deja el robot, no es captura
+        return False
     return f["mimeType"].startswith("image/") or f["name"].lower().endswith(IMAGE_EXT)
 
 
@@ -174,6 +176,7 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
     import reel_engine as E   # dependencias pesadas solo cuando hay trabajo
 
     stamp = datetime.now(ART).strftime("%Y-%m-%d %H%M")
+    preview_path = None
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         vpath = tmp / ("video" + (Path(b.video["name"]).suffix.lower() or ".mp4"))
@@ -190,17 +193,13 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
         dur = E.probe_duration(vpath)
         sw, sh = E.probe_size(vpath)
         low_quality = min(sw, sh) < MIN_SOURCE_SIDE
+        auto_cut = False
+        if not trim:
+            trim = E.detect_endcard(vpath, dur)        # placa de cierre de Instagram: se corta sola
+            auto_cut = trim is not None
         end = min(dur, trim) if trim else dur
-        # La marca de agua se difumina siempre: se busca en varios momentos del video.
-        box, ref = None, 0.0
-        for t in (2.0, end * 0.3, end * 0.6, 0.6, end * 0.85, end * 0.15):
-            t = min(max(0.0, t), max(0.0, end - 0.5))
-            box = E.suggest_watermark_box(vpath, t)
-            if box:
-                ref = t
-                break
-        print(f"Duración {end:.1f}s{' (cortado)' if trim else ''} · marca de agua: "
-              f"{'encontrada' if box else 'NO encontrada'}", flush=True)
+        print(f"Duración {end:.1f}s" + (" (cortado a mano)" if trim and not auto_cut else "")
+              + (" (placa de cierre de Instagram cortada)" if auto_cut else ""), flush=True)
 
         out = tmp / "final.mp4"
         last = [0.0]
@@ -210,12 +209,17 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
                 last[0] = v
                 print(f"  {int(v * 100):3d}% {txt}", flush=True)
 
-        info = E.render(vpath, ipaths, out, trim_end=trim, wm_box=box, wm_ref_time=ref, progress=prog)
-        flag = ("" if box else " - REVISAR marca") + (" - REVISAR calidad" if low_quality else "")
+        info = E.render(vpath, ipaths, out, trim_end=trim, progress=prog)
+        marca = info.get("cuadros_con_marca_ig") or 0
+        print(f"Marca de agua de Instagram detectada y difuminada en {marca}/{info['cuadros']} cuadros", flush=True)
+        flag = ("" if marca > 0 else " - REVISAR marca") + (" - REVISAR calidad" if low_quality else "")
         if low_quality:
             print(f"Video original de baja resolución ({sw}x{sh}): queda para revisar.", flush=True)
         final = f"Mira Abajo {stamp} - {b.label}{flag}"
         drive.upload(out, f["videos finales"], f"{final}.mp4", "video/mp4")
+        d = info["duracion"]
+        preview_path = Path(tempfile.gettempdir()) / f"vista_previa_{stamp.replace(' ', '_')}.jpg"
+        E.contact_sheet(out, preview_path, [min(d - 0.1, d * k) for k in (0.03, 0.2, 0.4, 0.6, 0.8, 0.98)])
         print(f"Subido a 'videos finales' · {info['comentarios']} comentarios, uno cada {info['cada']} s", flush=True)
 
         # descripción: la escrita a mano (si hay .txt) o la automática
@@ -227,6 +231,12 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
         drive.upload_text(cap, f["videos finales"], f"{final}.txt")
 
     _archive(drive, f, b, f"{stamp} - {b.label}")
+    if preview_path:
+        try:
+            arch = next(x for x in drive.list_children(f["procesados"]) if x["name"] == f"{stamp} - {b.label}")
+            drive.upload(preview_path, arch["id"], "vista previa.jpg", "image/jpeg")
+        except Exception:
+            traceback.print_exc()
 
 
 # ---------------- publicación ----------------
@@ -384,6 +394,28 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
     print("No hay reels que pasen el control de calidad para publicar.", flush=True)
 
 
+def reedit_batch(drive: Drive, f: dict[str, str], pick: str) -> None:
+    """Vuelve a mandar a editar un lote ya procesado: su carpeta de 'procesados' vuelve a 'videos'
+    y el reel final anterior queda marcado como reemplazado (no se publica)."""
+    folder = next((x for x in drive.list_children(f["procesados"])
+                   if x["mimeType"] == FOLDER and pick in x["name"].lower()), None)
+    if not folder:
+        print(f"Reeditar: no encontré en 'procesados' una carpeta que contenga «{pick}»", flush=True)
+        return
+    label = re.sub(r"^(ERROR )?\d{4}-\d{2}-\d{2} \d{4} - ", "", folder["name"])
+    for x in drive.list_children(f["videos finales"]):
+        if label.lower() in x["name"].lower() and "REEMPLAZADO" not in x["name"]:
+            base, ext = os.path.splitext(x["name"])
+            drive.rename(x["id"], f"{base} - REVISAR REEMPLAZADO{ext}")
+    # quitar la vista previa vieja para que no se tome como captura
+    for x in drive.list_children(folder["id"]):
+        if x["name"] == "vista previa.jpg":
+            drive.rename(x["id"], "vista previa (anterior).jpg")
+    drive.move(folder["id"], f["videos"], f["procesados"])
+    drive.rename(folder["id"], label)
+    print(f"Reeditar: «{label}» vuelve a la cola de edición", flush=True)
+
+
 def main() -> int:
     check_only = "--check" in sys.argv
     needed = ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "GOOGLE_REFRESH_TOKEN", "DRIVE_ROOT_ID"]
@@ -407,6 +439,9 @@ def main() -> int:
             print(f"Instagram conectado: @{cfg.get('username')} (página {cfg.get('page_name')})", flush=True)
         except Exception as e:
             print(f"No se pudo conectar con Instagram: {e}", flush=True)
+    reedit = os.environ.get("REEDIT_PICK", "").strip().lower()
+    if reedit:
+        reedit_batch(drive, f, reedit)
     batches, notes = find_batches(drive, f)
     due, why = publish_due(drive, f, force, root)
     if check_only:

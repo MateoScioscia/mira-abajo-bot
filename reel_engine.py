@@ -45,7 +45,7 @@ RADIUS = px(20)
 GAP = px(6)                  # separación vertical entre globitos
 STEP_X = px(28)              # corrimiento diagonal por globito
 START_X = px(40)
-BOTTOM_EDGE = H - px(40)       # borde inferior de la pila de abajo
+BOTTOM_EDGE = int(H * 0.80)    # borde inferior de la pila de abajo (por encima del texto que Instagram pone al pie)
 TOP_EDGE = px(80)            # borde superior de la pila de arriba
 ANIM = 0.18              # duración de la animación de entrada (s)
 POP_GAIN = 0.55          # volumen del pop
@@ -56,6 +56,13 @@ WM_ACCEPT = 0.5          # similitud mínima en una posición confirmada
 WM_HOLD = 8              # cuadros extra de blur antes/después (fundidos)
 WM_MAX_GAP = FPS         # huecos sin detección <= 1 s se cubren con la posición más cercana
 WM_SEARCH_SCALE = 0.5 / K    # la búsqueda se hace a media resolución (más rápido)
+
+# Sectores donde Instagram pone su marca de agua al descargar un reel (ícono + @nombre + línea de la canción).
+# Alterna entre los dos durante el video. Fracciones del cuadro: (x0, y0, x1, y1).
+IG_WATERMARK_SECTORS = [
+    (0.50, 0.225, 0.965, 0.345),   # arriba a la derecha (texto alineado a la derecha, se estira hacia la izquierda)
+    (0.035, 0.535, 0.52, 0.655),   # medio a la izquierda (texto alineado a la izquierda, se estira hacia la derecha)
+]
 
 ProgressFn = Optional[Callable[[float, str], None]]
 
@@ -460,10 +467,137 @@ def _ease_out_back(x: float) -> float:
     return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2
 
 
+def ig_sector_boxes() -> list[tuple[int, int, int, int]]:
+    return [(int(a * W), int(b * H), int(c * W), int(d * H)) for a, b, c, d in IG_WATERMARK_SECTORS]
+
+
+def _ig_icon_template(size: int) -> np.ndarray:
+    """Ícono de Instagram (cuadrado redondeado + círculo + punto) dibujado en blanco sobre negro."""
+    s = size * 4
+    t = int(0.11 * s)
+    r = int(0.28 * s)
+    outer = np.zeros((s, s), np.uint8)
+    cv2.rectangle(outer, (r, 0), (s - r, s), 255, -1)
+    cv2.rectangle(outer, (0, r), (s, s - r), 255, -1)
+    for cx, cy in [(r, r), (s - r, r), (r, s - r), (s - r, s - r)]:
+        cv2.circle(outer, (cx, cy), r, 255, -1)
+    inner = np.zeros_like(outer)
+    r2 = max(1, r - t)
+    cv2.rectangle(inner, (t + r2, t), (s - t - r2, s - t), 255, -1)
+    cv2.rectangle(inner, (t, t + r2), (s - t, s - t - r2), 255, -1)
+    for cx, cy in [(t + r2, t + r2), (s - t - r2, t + r2), (t + r2, s - t - r2), (s - t - r2, s - t - r2)]:
+        cv2.circle(inner, (cx, cy), r2, 255, -1)
+    img = cv2.subtract(outer, inner)
+    cv2.circle(img, (s // 2, s // 2), int(0.235 * s), 255, t, cv2.LINE_AA)
+    cv2.circle(img, (int(0.75 * s), int(0.25 * s)), int(0.06 * s), 255, -1, cv2.LINE_AA)
+    return cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
+
+
+IG_ICON_SIZE = 0.0514      # ancho del ícono respecto del ancho del cuadro
+IG_ICON_ON = 0.55          # similitud con la que se considera que el ícono está en el sector
+IG_ICON_GAP = int(1.5 * FPS)   # huecos cortos (fundidos) se cubren; más largos = sin marca
+
+
+def _endcard_score(g: np.ndarray) -> float:
+    x0, y0, x1, y1 = int(0.25 * W), int(0.30 * H), int(0.75 * W), int(0.62 * H)
+    roi = cv2.resize(g[y0:y1, x0:x1], None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    best = -1.0
+    for frac in (0.10, 0.115, 0.13, 0.145, 0.16):
+        tm = cv2.resize(_ig_icon_template(int(frac * W)), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        mask = cv2.dilate((tm > 40).astype(np.uint8) * 255, np.ones((7, 7), np.uint8))
+        r = np.nan_to_num(cv2.matchTemplate(roi, tm, cv2.TM_CCOEFF_NORMED, mask=mask),
+                          nan=-1.0, posinf=-1.0, neginf=-1.0)
+        best = max(best, float(r.max()))
+    return best
+
+
+def detect_endcard(video: str | Path, duration: Optional[float] = None) -> Optional[float]:
+    """Segundo donde empieza la placa de cierre que Instagram agrega al final de los reels descargados
+    (logo grande en el centro + @nombre). None si no hay."""
+    duration = duration or probe_duration(video)
+    frame = lambda t: cv2.cvtColor(grab_frame(video, t), cv2.COLOR_RGB2GRAY)
+    if _endcard_score(frame(max(0.0, duration - 0.3))) < IG_ICON_ON:
+        return None
+    t, step, first = duration - 0.3, 0.5, None
+    while t > max(0.0, duration - 15):                 # la placa dura pocos segundos
+        if _endcard_score(frame(t)) >= IG_ICON_ON:
+            first = t
+            t -= step
+        else:
+            break
+    if first is None:
+        return None
+    lo, hi = max(0.0, first - step), first             # afinar a ~0,1 s
+    while hi - lo > 0.1:
+        mid = (lo + hi) / 2
+        if _endcard_score(frame(mid)) >= IG_ICON_ON:
+            hi = mid
+        else:
+            lo = mid
+    return max(0.5, lo - 0.35)                          # un poco antes: la imagen se oscurece antes del logo
+
+
+def track_ig_sectors(video: str | Path, duration: float, progress: ProgressFn = None) -> list[list[tuple[int, int, int, int]]]:
+    """Para cada cuadro, qué sectores de marca de agua de Instagram hay que difuminar."""
+    sectors = ig_sector_boxes()
+    s = 0.5
+    tm = cv2.resize(_ig_icon_template(int(round(IG_ICON_SIZE * W))), None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+    mask = cv2.dilate((tm > 40).astype(np.uint8) * 255, np.ones((7, 7), np.uint8))
+    rd = _frame_reader(video, duration, "gray")
+    total = max(1, int(duration * FPS))
+    on: list[list[bool]] = []
+    n = 0
+    while True:
+        raw = rd.stdout.read(W * H)
+        if len(raw) < W * H:
+            break
+        g = np.frombuffer(raw, np.uint8).reshape(H, W)
+        row = []
+        for x0, y0, x1, y1 in sectors:
+            roi = cv2.resize(g[y0:y1, x0:x1], None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
+            r = np.nan_to_num(cv2.matchTemplate(roi, tm, cv2.TM_CCOEFF_NORMED, mask=mask),
+                              nan=-1.0, posinf=-1.0, neginf=-1.0)
+            row.append(float(r.max()) >= IG_ICON_ON)
+        on.append(row)
+        n += 1
+        if n % 15 == 0:
+            _progress(progress, 0.05 + 0.35 * n / total, "Buscando la marca de agua…")
+    rd.wait()
+    nfr = len(on)
+    out: list[list[tuple[int, int, int, int]]] = [[] for _ in range(nfr)]
+    for si, box in enumerate(sectors):
+        hits = np.array([i for i in range(nfr) if on[i][si]])
+        if hits.size == 0:
+            continue
+        for i in range(nfr):
+            d = int(np.abs(hits - i).min())
+            if d <= IG_ICON_GAP:
+                out[i].append(box)
+    return out
+
+
+def contact_sheet(video: str | Path, out_jpg: str | Path, times: Sequence[float], width: int = 270) -> Path:
+    """Hoja con varios cuadros del video (para revisar rápido cómo quedó)."""
+    frames = []
+    for t in times:
+        try:
+            frames.append(Image.fromarray(grab_frame(video, t)).resize((width, int(width * H / W)), Image.LANCZOS))
+        except Exception:
+            pass
+    sheet = Image.new("RGB", (width * max(1, len(frames)), int(width * H / W)), "black")
+    for k, fr in enumerate(frames):
+        sheet.paste(fr, (k * width, 0))
+    sheet.save(out_jpg, quality=85)
+    return Path(out_jpg)
+
+
 def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out: str | Path,
            trim_end: Optional[float] = None,
            wm_box: Optional[tuple[int, int, int, int]] = None, wm_ref_time: float = 0.0,
-           progress: ProgressFn = None) -> dict:
+           progress: ProgressFn = None, ig_sectors: bool = True) -> dict:
+    """Genera el reel. Devuelve un resumen con tiempos y detecciones.
+    ig_sectors=True detecta el ícono de Instagram en sus dos sectores fijos y difumina el sector completo
+    (ícono + @nombre + canción) mientras la marca está ahí."""
     """Genera el reel. Devuelve un resumen con tiempos y detecciones."""
     out = Path(out)
     work = out.parent
@@ -480,6 +614,7 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
     starts = [i * slot for i in range(n)]
     tops, lefts = layout(bubbles)
 
+    sector_frames = track_ig_sectors(video, duration, progress) if ig_sectors else None
     wm_frames = None
     if wm_box:
         parts = watermark_parts(video, wm_ref_time, wm_box)
@@ -499,12 +634,18 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
     total = max(1, int(duration * FPS))
     i = 0
     blurred_frames = 0
+    sector_hits = 0
     while True:
         raw = reader.stdout.read(W * H * 3)
         if len(raw) < W * H * 3:
             break
         t = i / FPS
         fb = np.frombuffer(raw, np.uint8).reshape(H, W, 3).copy()
+        if sector_frames is not None and i < len(sector_frames):
+            if sector_frames[i]:
+                sector_hits += 1
+            for b in sector_frames[i]:
+                blur_box(fb, b, margin=0)
         if wm_frames is not None and i < len(wm_frames) and wm_frames[i]:
             blurred_frames += 1
             for b in wm_frames[i]:
@@ -538,4 +679,5 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
     _progress(progress, 1.0, "¡Listo!")
     return {"duracion": round(duration, 2), "comentarios": n, "cada": round(slot, 2),
             "inicios": [round(s, 2) for s in starts], "cuadros": i,
-            "cuadros_con_blur": blurred_frames if wm_frames is not None else None}
+            "cuadros_con_blur": blurred_frames if wm_frames is not None else None,
+            "cuadros_con_marca_ig": sector_hits if sector_frames is not None else None}

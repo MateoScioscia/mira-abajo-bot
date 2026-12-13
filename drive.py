@@ -143,6 +143,10 @@ class Drive:
         return self._req("POST", UPLOAD, params={"uploadType": "multipart", "fields": "id"}, body=body,
                          headers={"Content-Type": f"multipart/related; boundary={boundary}"})["id"]
 
+    def rename(self, file_id: str, name: str) -> None:
+        self._req("PATCH", f"{API}/files/{file_id}", params={"fields": "id"},
+                  body=json.dumps({"name": name}).encode(), headers={"Content-Type": "application/json"})
+
     def move(self, file_id: str, new_parent: str, old_parent: str) -> None:
         self._req("PATCH", f"{API}/files/{file_id}",
                   params={"addParents": new_parent, "removeParents": old_parent, "fields": "id"},

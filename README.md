@@ -6,13 +6,16 @@ Robot que arma los reels de la cuenta **Mirá Abajo** (@miraabajo.clips) a parti
 
 En Google Drive, dentro de la carpeta **Mira abajo**:
 
-1. Subí el video a **videos**.
-2. Subí las capturas de los comentarios a **fotos**. Aparecen en el orden de su nombre de archivo (IMG_2506, IMG_2507…).
-3. En 10–20 minutos aparece el reel terminado en **videos finales**. Los originales se mueven a **procesados**.
+**Un video:** subí el video a **videos** y sus capturas a **fotos**.
+
+**Varios videos a la vez:** dentro de **videos** creá una carpeta por video (por ejemplo `pelotazo`) y poné adentro el video y sus capturas. Cada carpeta se edita por separado.
+
+En 5–15 minutos aparece el reel terminado en **videos finales**. Los originales se mueven solos a **procesados** (no hace falta borrar nada).
 
 Reglas:
-- Un video con sus capturas por vez. Esperá a que salga el final antes de subir el siguiente.
-- Para cortar el final (propaganda, cierre de la cuenta), poné en el nombre del video `corte 8` → se corta en el segundo 8.
+- Las capturas aparecen en el orden de su nombre de archivo (IMG_2506, IMG_2507…).
+- Para cortar el final (propaganda, cierre de la cuenta), poné en el nombre del video o de su carpeta `corte 8` → se corta en el segundo 8.
+- La marca de agua de la cuenta dueña se difumina siempre. Si no la encuentra, el archivo final termina en `REVISAR marca`.
 - Si algo falla, aparece un archivo `ERROR ….txt` en **videos finales** con el motivo.
 - Solo se usan videos con el permiso del dueño.
 

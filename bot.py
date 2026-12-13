@@ -329,48 +329,50 @@ def _caption_from_processed(drive: Drive, f: dict[str, str], stem: str) -> str:
 
 
 def publish_one(drive: Drive, f: dict[str, str], root: str) -> None:
+    """Publica el reel más viejo de la cola que pase el control de calidad (uno por corrida)."""
     cfg = IG.load_credentials(drive, root)
     if not cfg:
         print("Instagram todavía no está conectado: no se publica.", flush=True)
         return
-    item = publish_queue(drive, f)[0]
-    stem = item["name"][:-4]
-    siblings = {x["name"]: x for x in drive.list_children(f["videos finales"])}
-    txt = siblings.get(f"{stem}.txt")
-    if txt:
-        cap = drive.download_text(txt["id"]).strip()
-    else:
-        cap = _caption_from_processed(drive, f, stem)
-        txt = {"id": drive.upload_text(cap, f["videos finales"], f"{stem}.txt"), "name": f"{stem}.txt"}
     pub = drive.find_or_create_folder(f["videos finales"], "publicados")
-    with tempfile.TemporaryDirectory() as tmp:
-        p = Path(tmp) / "reel.mp4"
-        drive.download(item["id"], p)
-        probs = quality_problems(p)
-        if probs:
-            print("No pasa el control de calidad: " + "; ".join(probs), flush=True)
-            drive.rename(item["id"], f"{stem} - REVISAR calidad.mp4")
+    for item in publish_queue(drive, f):
+        stem = item["name"][:-4]
+        siblings = {x["name"]: x for x in drive.list_children(f["videos finales"])}
+        txt = siblings.get(f"{stem}.txt")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "reel.mp4"
+            drive.download(item["id"], p)
+            probs = quality_problems(p)
+            if probs:
+                print(f"«{stem}» no pasa el control de calidad: " + "; ".join(probs), flush=True)
+                drive.rename(item["id"], f"{stem} - REVISAR calidad.mp4")
+                if txt:
+                    drive.rename(txt["id"], f"{stem} - REVISAR calidad.txt")
+                continue
             if txt:
-                drive.rename(txt["id"], f"{stem} - REVISAR calidad.txt")
-            return
-        print(f"Publicando en Instagram (@{cfg.get('username')})…", flush=True)
-        try:
-            link = IG.publish_reel(cfg, p, cap, log=lambda m: print(m, flush=True))
-        except Exception as e:
-            print(f"Falló la publicación: {e}", flush=True)
-            drive.rename(item["id"], f"{stem} - ERROR publicacion.mp4")
-            drive.upload_text(f"No se pudo publicar «{stem}».\n\nMotivo: {e}\n\nPara reintentar, sacale "
-                              f"' - ERROR publicacion' al nombre del video.", f["videos finales"],
-                              f"ERROR publicacion - {stem}.txt")
-            raise
-    stamp = _now().strftime("%Y-%m-%d %H%M")
-    drive.move(item["id"], pub, f["videos finales"])
-    drive.rename(item["id"], f"{stamp} - {item['name']}")
-    if txt:
+                cap = drive.download_text(txt["id"]).strip()
+            else:
+                cap = _caption_from_processed(drive, f, stem)
+                txt = {"id": drive.upload_text(cap, f["videos finales"], f"{stem}.txt"), "name": f"{stem}.txt"}
+            print(f"Publicando en Instagram (@{cfg.get('username')})…", flush=True)
+            try:
+                link = IG.publish_reel(cfg, p, cap, log=lambda m: print(m, flush=True))
+            except Exception as e:
+                print(f"Falló la publicación: {e}", flush=True)
+                drive.rename(item["id"], f"{stem} - ERROR publicacion.mp4")
+                drive.upload_text(f"No se pudo publicar «{stem}».\n\nMotivo: {e}\n\nPara reintentar, sacale "
+                                  f"' - ERROR publicacion' al nombre del video.", f["videos finales"],
+                                  f"ERROR publicacion - {stem}.txt")
+                raise
+        stamp = _now().strftime("%Y-%m-%d %H%M")
+        drive.move(item["id"], pub, f["videos finales"])
+        drive.rename(item["id"], f"{stamp} - {item['name']}")
         drive.update_text(txt["id"], f"{cap}\n\n---\nPublicado: {link}")
         drive.move(txt["id"], pub, f["videos finales"])
         drive.rename(txt["id"], f"{stamp} - {txt['name']}")
-    print(f"Publicado: {link}", flush=True)
+        print(f"Publicado: {link}", flush=True)
+        return
+    print("No hay reels que pasen el control de calidad para publicar.", flush=True)
 
 
 def main() -> int:

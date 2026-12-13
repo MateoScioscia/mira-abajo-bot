@@ -156,6 +156,11 @@ class Drive:
         self._req("PATCH", f"{API}/files/{file_id}", params={"fields": "id"},
                   body=json.dumps({"name": name}).encode(), headers={"Content-Type": "application/json"})
 
+    def trash(self, file_id: str) -> None:
+        """Manda a la papelera (Drive la vacía sola a los 30 días; hasta entonces se puede restaurar)."""
+        self._req("PATCH", f"{API}/files/{file_id}", params={"fields": "id"},
+                  body=json.dumps({"trashed": True}).encode(), headers={"Content-Type": "application/json"})
+
     def move(self, file_id: str, new_parent: str, old_parent: str) -> None:
         self._req("PATCH", f"{API}/files/{file_id}",
                   params={"addParents": new_parent, "removeParents": old_parent, "fields": "id"},

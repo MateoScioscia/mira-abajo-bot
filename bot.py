@@ -53,6 +53,7 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp")
 SLOTS = [(12, 30), (19, 30), (22, 0)]        # franjas de publicación (hora Argentina)
 SLOT_WINDOW_MIN = 100                        # minutos en que una franja sigue "abierta"
 MAX_PER_DAY = 3
+KEEP_DAYS = int(os.environ.get("KEEP_DAYS", "5"))   # días que se guardan los archivos de un reel ya publicado
 MAX_BATCHES_PER_RUN = int(os.environ.get("MAX_BATCHES_PER_RUN", "6"))   # el resto sigue en la próxima corrida
 MIN_SOURCE_SIDE = 540                        # videos más chicos que esto se marcan para revisar
 
@@ -395,6 +396,62 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
     print("No hay reels que pasen el control de calidad para publicar.", flush=True)
 
 
+HISTORY_NAME = "historial publicaciones.txt"
+_FINAL_RE = re.compile(r"Mira Abajo (\d{4}-\d{2}-\d{2} \d{4}) - (.+?)(?: - REVISAR.*)?\.mp4$", re.IGNORECASE)
+
+
+def _stamp_of(name: str) -> datetime | None:
+    m = re.match(r"(?:ERROR )?(\d{4}-\d{2}-\d{2}) (\d{4}) - ", name)
+    return datetime.strptime(m.group(1) + m.group(2), "%Y-%m-%d%H%M").replace(tzinfo=ART) if m else None
+
+
+def cleanup_old(drive: Drive, f: dict[str, str]) -> None:
+    """A los KEEP_DAYS días de publicado un reel, manda a la papelera su video final, su .txt y su carpeta
+    de 'procesados' (original + capturas + vista previa). El link queda anotado en el historial.
+    También limpia los finales REEMPLAZADOS viejos. Nada que siga en cola se toca."""
+    if KEEP_DAYS <= 0:
+        return
+    limit = _now() - timedelta(days=KEEP_DAYS)
+    pub = drive.find_or_create_folder(f["videos finales"], "publicados")
+    items = drive.list_children(pub)
+    by_name = {x["name"]: x for x in items}
+    procesados = {x["name"]: x for x in drive.list_children(f["procesados"])}
+    history, trashed = [], 0
+    for x in sorted(items, key=lambda x: x["name"]):
+        when = _stamp_of(x["name"])
+        if not when or when >= limit or not x["name"].lower().endswith(".mp4"):
+            continue
+        stem = x["name"][:-4]
+        txt = by_name.get(f"{stem}.txt")
+        link = ""
+        if txt:
+            m = re.search(r"Publicado:\s*(\S+)", drive.download_text(txt["id"]))
+            link = m.group(1) if m else ""
+        history.append(f"{when:%Y-%m-%d %H:%M} | {stem.split(' - ', 1)[-1]} | {link}")
+        drive.trash(x["id"]); trashed += 1
+        if txt:
+            drive.trash(txt["id"]); trashed += 1
+        m = _FINAL_RE.search(x["name"])
+        if m and (folder := procesados.get(f"{m.group(1)} - {m.group(2)}")):
+            drive.trash(folder["id"]); trashed += 1
+    # finales reemplazados por una reedición
+    for x in drive.list_children(f["videos finales"]):
+        m = _FINAL_RE.search(x["name"].replace(".txt", ".mp4"))
+        if "REEMPLAZADO" in x["name"] and m:
+            when = datetime.strptime(m.group(1), "%Y-%m-%d %H%M").replace(tzinfo=ART)
+            if when < limit:
+                drive.trash(x["id"]); trashed += 1
+    if history:
+        h = by_name.get(HISTORY_NAME)
+        if h:
+            drive.update_text(h["id"], drive.download_text(h["id"]).rstrip("\n") + "\n" + "\n".join(history) + "\n")
+        else:
+            drive.upload_text("Fecha | Reel | Link\n" + "\n".join(history) + "\n", pub, HISTORY_NAME)
+    if trashed:
+        print(f"Limpieza: {trashed} archivo(s)/carpeta(s) de reels publicados hace más de {KEEP_DAYS} días "
+              f"pasaron a la papelera", flush=True)
+
+
 def reedit_batch(drive: Drive, f: dict[str, str], pick: str) -> None:
     """Vuelve a mandar a editar un lote ya procesado: su carpeta de 'procesados' vuelve a 'videos'
     y el reel final anterior queda marcado como reemplazado (no se publica)."""
@@ -455,6 +512,10 @@ def main() -> int:
         return 0
 
     failed = 0
+    try:
+        cleanup_old(drive, f)
+    except Exception:
+        traceback.print_exc()          # la limpieza nunca frena la edición ni la publicación
     published = False
     # Si la franja está abierta, primero se publica (así una tanda grande de ediciones no la demora).
     if due and publish_queue(drive, f):          # con la cola vacía se espera a lo que se edite ahora

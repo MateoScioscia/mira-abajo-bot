@@ -10,6 +10,10 @@ on:
         description: "Publicar el próximo reel ya (sin esperar la franja horaria)"
         type: boolean
         default: false
+      prueba:
+        description: "Publicación de PRUEBA (publica el próximo reel pero lo deja en la cola)"
+        type: boolean
+        default: false
 
 concurrency:
   group: mira-abajo-bot
@@ -31,6 +35,7 @@ jobs:
       META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
       META_USER_TOKEN: ${{ secrets.META_USER_TOKEN }}
       PUBLISH_NOW: ${{ inputs.publicar_ya }}
+      PUBLISH_TEST: ${{ inputs.prueba }}
     steps:
       - uses: actions/checkout@v4
 

@@ -289,8 +289,8 @@ def quality_problems(path: Path) -> list[str]:
     probs = []
     w, h = E.probe_size(path)
     dur = E.probe_duration(path)
-    if (w, h) != (E.W, E.H):
-        probs.append(f"resolución {w}x{h} (se espera {E.W}x{E.H})")
+    if w < 720 or h <= 0 or abs(w / h - 9 / 16) > 0.02:
+        probs.append(f"resolución {w}x{h} (se espera vertical 9:16, mínimo 720x1280)")
     if not 3 <= dur <= 900:
         probs.append(f"duración {dur:.1f}s (Instagram acepta 3 s a 15 min)")
     if not E.has_audio(path):
@@ -328,8 +328,9 @@ def _caption_from_processed(drive: Drive, f: dict[str, str], stem: str) -> str:
     return cap
 
 
-def publish_one(drive: Drive, f: dict[str, str], root: str) -> None:
-    """Publica el reel más viejo de la cola que pase el control de calidad (uno por corrida)."""
+def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) -> None:
+    """Publica el reel más viejo de la cola que pase el control de calidad (uno por corrida).
+    En modo prueba lo publica pero lo deja en la cola (no lo mueve a 'publicados')."""
     cfg = IG.load_credentials(drive, root)
     if not cfg:
         print("Instagram todavía no está conectado: no se publica.", flush=True)
@@ -364,6 +365,9 @@ def publish_one(drive: Drive, f: dict[str, str], root: str) -> None:
                                   f"' - ERROR publicacion' al nombre del video.", f["videos finales"],
                                   f"ERROR publicacion - {stem}.txt")
                 raise
+        if test:
+            print(f"Publicado en modo PRUEBA (queda en la cola): {link}", flush=True)
+            return
         stamp = _now().strftime("%Y-%m-%d %H%M")
         drive.move(item["id"], pub, f["videos finales"])
         drive.rename(item["id"], f"{stamp} - {item['name']}")
@@ -388,7 +392,8 @@ def main() -> int:
     drive = Drive.from_env()
     root = os.environ["DRIVE_ROOT_ID"].strip()
     f = folders(drive, root)
-    force = os.environ.get("PUBLISH_NOW", "").lower() in ("1", "true", "yes")
+    test = os.environ.get("PUBLISH_TEST", "").lower() in ("1", "true", "yes")
+    force = test or os.environ.get("PUBLISH_NOW", "").lower() in ("1", "true", "yes")
     # Primera conexión con Meta: apenas están los secretos, se canjea el token y se guarda (no vence).
     if all(os.environ.get(k, "").strip() for k in ("META_APP_ID", "META_APP_SECRET", "META_USER_TOKEN")) and \
             not any(x["name"] == IG.CONFIG_NAME for x in drive.list_children(root)):
@@ -434,7 +439,7 @@ def main() -> int:
     if due:
         print(f"--- Instagram ({why}) ---", flush=True)
         try:
-            publish_one(drive, f, root)
+            publish_one(drive, f, root, test=test)
         except Exception:
             failed += 1
             traceback.print_exc()

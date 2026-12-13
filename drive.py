@@ -143,6 +143,15 @@ class Drive:
         return self._req("POST", UPLOAD, params={"uploadType": "multipart", "fields": "id"}, body=body,
                          headers={"Content-Type": f"multipart/related; boundary={boundary}"})["id"]
 
+    def download_text(self, file_id: str) -> str:
+        r = self._req("GET", f"{API}/files/{file_id}", params={"alt": "media"}, raw=True)
+        with r:
+            return r.read().decode("utf-8", errors="replace")
+
+    def update_text(self, file_id: str, text: str) -> None:
+        self._req("PATCH", f"{UPLOAD}/{file_id}", params={"uploadType": "media", "fields": "id"},
+                  body=text.encode("utf-8"), headers={"Content-Type": "text/plain; charset=UTF-8"})
+
     def rename(self, file_id: str, name: str) -> None:
         self._req("PATCH", f"{API}/files/{file_id}", params={"fields": "id"},
                   body=json.dumps({"name": name}).encode(), headers={"Content-Type": "application/json"})

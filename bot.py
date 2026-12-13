@@ -18,6 +18,14 @@ Reglas:
   - La marca de agua (ícono + @nombre de la cuenta dueña) SIEMPRE se busca y se difumina.
     Si no se encuentra, el reel igual se genera pero el nombre termina en "REVISAR marca".
 
+Publicación en Instagram (si está conectada con Meta):
+  - Cada reel terminado queda en "videos finales" con su descripción en un .txt del mismo nombre
+    (se puede editar antes de que salga).
+  - Se publican solos en las franjas 12:30, 19:30 y 22:00 (hora Argentina), uno por franja.
+  - Antes de publicar se controla la calidad (1080x1920, duración, audio). Lo que no pasa el control
+    o dice "REVISAR" en el nombre queda esperando.
+  - Lo publicado se mueve a "videos finales/publicados" y el .txt guarda el link.
+
 Uso:
   python bot.py --check   -> solo dice si hay algo para procesar (sin dependencias pesadas)
   python bot.py           -> procesa todos los lotes listos
@@ -36,11 +44,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from drive import FOLDER, Drive
+import instagram as IG
 
 SETTLE_SECONDS = int(os.environ.get("SETTLE_SECONDS", "120"))
 ART = timezone(timedelta(hours=-3))   # hora de Argentina para los nombres
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".heic", ".heif", ".webp")
+SLOTS = [(12, 30), (19, 30), (22, 0)]        # franjas de publicación (hora Argentina)
+SLOT_WINDOW_MIN = 100                        # minutos en que una franja sigue "abierta"
+MAX_PER_DAY = 3
+MIN_SOURCE_SIDE = 540                        # videos más chicos que esto se marcan para revisar
 
 
 def _natural(name: str):
@@ -58,6 +71,10 @@ def _is_video(f: dict) -> bool:
 
 def _is_image(f: dict) -> bool:
     return f["mimeType"].startswith("image/") or f["name"].lower().endswith(IMAGE_EXT)
+
+
+def _is_text(f: dict) -> bool:
+    return f["mimeType"] == "text/plain" or f["name"].lower().endswith(".txt")
 
 
 def _clean(name: str) -> str:
@@ -79,6 +96,7 @@ class Batch:
     images: list[dict]
     items: list[tuple[dict, str]]   # (archivo o carpeta, carpeta padre) a mover a procesados
     trim_text: str             # texto donde buscar "corte N"
+    caption_file: dict | None = None   # .txt con descripción escrita a mano (opcional)
 
 
 def folders(drive: Drive, root: str) -> dict[str, str]:
@@ -113,18 +131,22 @@ def find_batches(drive: Drive, f: dict[str, str]) -> tuple[list[Batch], list[str
         if not ok:
             notes.append(f"carpeta subiéndose ({age} s desde el último archivo)")
             continue
+        txts = [x for x in kids if _is_text(x)]
         ready.append(Batch(_clean(sub["name"]), vids[0], imgs, [(sub, f["videos"])],
-                           f"{sub['name']} {vids[0]['name']}"))
+                           f"{sub['name']} {vids[0]['name']}", txts[0] if txts else None))
 
     # 1) video suelto + capturas sueltas
     vids = sorted([x for x in top if _is_video(x)], key=_ts)
-    imgs = sorted([x for x in drive.list_children(f["fotos"]) if _is_image(x)], key=lambda x: _natural(x["name"]))
+    fotos = drive.list_children(f["fotos"])
+    imgs = sorted([x for x in fotos if _is_image(x)], key=lambda x: _natural(x["name"]))
+    txts = [(x, f["fotos"]) for x in fotos if _is_text(x)] + [(x, f["videos"]) for x in top if _is_text(x)]
     if vids and imgs:
         ok, age = _settled(vids + imgs)
         if ok:
             v = vids[0]
             ready.append(Batch(_clean(Path(v["name"]).stem), v, imgs,
-                               [(v, f["videos"])] + [(i, f["fotos"]) for i in imgs], v["name"]))
+                               [(v, f["videos"])] + [(i, f["fotos"]) for i in imgs] + txts, v["name"],
+                               txts[0][0] if txts else None))
         else:
             notes.append(f"lote suelto subiéndose ({age} s desde el último archivo)")
     elif vids or imgs:
@@ -166,6 +188,8 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
 
         trim = trim_from_name(b.trim_text)
         dur = E.probe_duration(vpath)
+        sw, sh = E.probe_size(vpath)
+        low_quality = min(sw, sh) < MIN_SOURCE_SIDE
         end = min(dur, trim) if trim else dur
         # La marca de agua se difumina siempre: se busca en varios momentos del video.
         box, ref = None, 0.0
@@ -187,11 +211,138 @@ def process(drive: Drive, f: dict[str, str], b: Batch) -> None:
                 print(f"  {int(v * 100):3d}% {txt}", flush=True)
 
         info = E.render(vpath, ipaths, out, trim_end=trim, wm_box=box, wm_ref_time=ref, progress=prog)
-        flag = "" if box else " - REVISAR marca"
-        drive.upload(out, f["videos finales"], f"Mira Abajo {stamp} - {b.label}{flag}.mp4", "video/mp4")
+        flag = ("" if box else " - REVISAR marca") + (" - REVISAR calidad" if low_quality else "")
+        if low_quality:
+            print(f"Video original de baja resolución ({sw}x{sh}): queda para revisar.", flush=True)
+        final = f"Mira Abajo {stamp} - {b.label}{flag}"
+        drive.upload(out, f["videos finales"], f"{final}.mp4", "video/mp4")
         print(f"Subido a 'videos finales' · {info['comentarios']} comentarios, uno cada {info['cada']} s", flush=True)
 
+        # descripción: la escrita a mano (si hay .txt) o la automática
+        if b.caption_file:
+            cap = drive.download_text(b.caption_file["id"]).strip()
+        else:
+            import caption as C
+            cap, _ = C.caption_for_images(ipaths, seed=b.label)
+        drive.upload_text(cap, f["videos finales"], f"{final}.txt")
+
     _archive(drive, f, b, f"{stamp} - {b.label}")
+
+
+# ---------------- publicación ----------------
+def _now() -> datetime:
+    return datetime.now(ART)
+
+
+def _slot_open(now: datetime) -> tuple[int, int] | None:
+    for hh, mm in SLOTS:
+        start = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if start <= now < start + timedelta(minutes=SLOT_WINDOW_MIN):
+            return hh, mm
+    return None
+
+
+def _published_today(drive: Drive, pub_id: str, now: datetime) -> list[datetime]:
+    out = []
+    for x in drive.list_children(pub_id):
+        m = re.match(r"(\d{4}-\d{2}-\d{2}) (\d{4}) - ", x["name"])
+        if m and m.group(1) == now.strftime("%Y-%m-%d") and x["name"].lower().endswith(".mp4"):
+            out.append(datetime.strptime(m.group(1) + m.group(2), "%Y-%m-%d%H%M").replace(tzinfo=ART))
+    return out
+
+
+def publish_queue(drive: Drive, f: dict[str, str]) -> list[dict]:
+    items = drive.list_children(f["videos finales"])
+    return sorted([x for x in items if x["name"].lower().endswith(".mp4")
+                   and "REVISAR" not in x["name"] and "ERROR" not in x["name"]], key=_ts)
+
+
+def _ig_configured(drive: Drive, root: str) -> bool:
+    if all(os.environ.get(k, "").strip() for k in ("META_APP_ID", "META_APP_SECRET", "META_USER_TOKEN")):
+        return True
+    return any(x["name"] == IG.CONFIG_NAME for x in drive.list_children(root))
+
+
+def publish_due(drive: Drive, f: dict[str, str], force: bool, root: str) -> tuple[bool, str]:
+    if not _ig_configured(drive, root):
+        return False, "Instagram no conectado todavía"
+    if not publish_queue(drive, f):
+        return False, "sin reels para publicar"
+    now = _now()
+    if force:
+        return True, "publicación forzada"
+    slot = _slot_open(now)
+    if not slot:
+        return False, "fuera de franja de publicación"
+    pub = drive.find_or_create_folder(f["videos finales"], "publicados")
+    done = _published_today(drive, pub, now)
+    if len(done) >= MAX_PER_DAY:
+        return False, "ya se publicó el máximo del día"
+    start = now.replace(hour=slot[0], minute=slot[1], second=0, microsecond=0)
+    if any(start <= d < start + timedelta(minutes=SLOT_WINDOW_MIN) for d in done):
+        return False, "esta franja ya tiene publicación"
+    return True, f"franja {slot[0]:02d}:{slot[1]:02d}"
+
+
+def quality_problems(path: Path) -> list[str]:
+    import reel_engine as E
+    probs = []
+    w, h = E.probe_size(path)
+    dur = E.probe_duration(path)
+    if (w, h) != (E.W, E.H):
+        probs.append(f"resolución {w}x{h} (se espera {E.W}x{E.H})")
+    if not 3 <= dur <= 900:
+        probs.append(f"duración {dur:.1f}s (Instagram acepta 3 s a 15 min)")
+    if not E.has_audio(path):
+        probs.append("sin audio")
+    size_mb = path.stat().st_size / 1e6
+    if size_mb > 300:
+        probs.append(f"pesa {size_mb:.0f} MB (máximo 300)")
+    kbps = path.stat().st_size * 8 / 1000 / max(dur, 0.1)
+    if kbps < 1500:
+        probs.append(f"calidad baja ({kbps:.0f} kbps)")
+    return probs
+
+
+def publish_one(drive: Drive, f: dict[str, str], root: str) -> None:
+    cfg = IG.load_credentials(drive, root)
+    if not cfg:
+        print("Instagram todavía no está conectado: no se publica.", flush=True)
+        return
+    item = publish_queue(drive, f)[0]
+    stem = item["name"][:-4]
+    siblings = {x["name"]: x for x in drive.list_children(f["videos finales"])}
+    txt = siblings.get(f"{stem}.txt")
+    cap = drive.download_text(txt["id"]).strip() if txt else "👇 Mirá abajo, ahí está lo bueno\n\n#humor #comentarios #argentina"
+    pub = drive.find_or_create_folder(f["videos finales"], "publicados")
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "reel.mp4"
+        drive.download(item["id"], p)
+        probs = quality_problems(p)
+        if probs:
+            print("No pasa el control de calidad: " + "; ".join(probs), flush=True)
+            drive.rename(item["id"], f"{stem} - REVISAR calidad.mp4")
+            if txt:
+                drive.rename(txt["id"], f"{stem} - REVISAR calidad.txt")
+            return
+        print(f"Publicando en Instagram (@{cfg.get('username')})…", flush=True)
+        try:
+            link = IG.publish_reel(cfg, p, cap, log=lambda m: print(m, flush=True))
+        except Exception as e:
+            print(f"Falló la publicación: {e}", flush=True)
+            drive.rename(item["id"], f"{stem} - ERROR publicacion.mp4")
+            drive.upload_text(f"No se pudo publicar «{stem}».\n\nMotivo: {e}\n\nPara reintentar, sacale "
+                              f"' - ERROR publicacion' al nombre del video.", f["videos finales"],
+                              f"ERROR publicacion - {stem}.txt")
+            raise
+    stamp = _now().strftime("%Y-%m-%d %H%M")
+    drive.move(item["id"], pub, f["videos finales"])
+    drive.rename(item["id"], f"{stamp} - {item['name']}")
+    if txt:
+        drive.update_text(txt["id"], f"{cap}\n\n---\nPublicado: {link}")
+        drive.move(txt["id"], pub, f["videos finales"])
+        drive.rename(txt["id"], f"{stamp} - {txt['name']}")
+    print(f"Publicado: {link}", flush=True)
 
 
 def main() -> int:
@@ -205,14 +356,18 @@ def main() -> int:
             _output("pending=false")
         return 0
     drive = Drive.from_env()
-    f = folders(drive, os.environ["DRIVE_ROOT_ID"].strip())
+    root = os.environ["DRIVE_ROOT_ID"].strip()
+    f = folders(drive, root)
+    force = os.environ.get("PUBLISH_NOW", "").lower() in ("1", "true", "yes")
     batches, notes = find_batches(drive, f)
+    due, why = publish_due(drive, f, force, root)
     if check_only:
-        _output(f"pending={'true' if batches else 'false'}")
-        print(f"Lotes listos: {len(batches)}" + (f" · {'; '.join(notes)}" if notes else ""))
+        _output(f"pending={'true' if (batches or due) else 'false'}")
+        print(f"Lotes listos: {len(batches)}" + (f" · {'; '.join(notes)}" if notes else "")
+              + f" · Instagram: {why}")
         return 0
-    if not batches:
-        print("Nada para hacer" + (f": {'; '.join(notes)}" if notes else ""))
+    if not batches and not due:
+        print("Nada para hacer" + (f": {'; '.join(notes)}" if notes else "") + f" · Instagram: {why}")
         return 0
 
     failed = 0
@@ -235,6 +390,18 @@ def main() -> int:
                 _archive(drive, f, b, f"ERROR {stamp} - {b.label}")
             except Exception:
                 traceback.print_exc()
+
+    # publicación (se vuelve a evaluar: lo recién editado también puede salir si la franja está abierta)
+    due, why = publish_due(drive, f, force, root)
+    if due:
+        print(f"--- Instagram ({why}) ---", flush=True)
+        try:
+            publish_one(drive, f, root)
+        except Exception:
+            failed += 1
+            traceback.print_exc()
+    else:
+        print(f"Instagram: {why}", flush=True)
     return 1 if failed else 0
 
 

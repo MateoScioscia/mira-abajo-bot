@@ -79,6 +79,19 @@ def probe_duration(video: str | Path) -> float:
     return int(h) * 3600 + int(mi) * 60 + float(s)
 
 
+def probe_size(video: str | Path) -> tuple[int, int]:
+    """Ancho y alto con los que se ve el video (tiene en cuenta la rotación del celular)."""
+    out = subprocess.run([FFMPEG, "-hide_banner", "-i", str(video)], capture_output=True, text=True,
+                         errors="ignore").stderr
+    m = re.search(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b", out)
+    if not m:
+        return 0, 0
+    w, h = int(m.group(1)), int(m.group(2))
+    if re.search(r"rotation of -?(90|270)", out) or re.search(r"rotate\s*:\s*(90|270)", out):
+        w, h = h, w
+    return w, h
+
+
 def has_audio(video: str | Path) -> bool:
     out = subprocess.run([FFMPEG, "-hide_banner", "-i", str(video)], capture_output=True, text=True,
                          errors="ignore").stderr
@@ -122,6 +135,31 @@ class Bubble:
     pad: int             # margen de sombra alrededor del globito
     w: int               # ancho del globito
     h: int               # alto del globito
+
+
+def comment_text_crop(src: str | Path | Image.Image) -> tuple[Image.Image, tuple[int, int, int], bool]:
+    """Recorte de la captura con SOLO el texto del comentario (sin usuario, foto, likes ni 'Responder').
+    Devuelve (recorte a resolución original, color de fondo, es_modo_claro)."""
+    img = (src if isinstance(src, Image.Image) else Image.open(src)).convert("RGB")
+    rgb = np.asarray(img, dtype=np.int16)
+    g = np.asarray(img.convert("L"), dtype=np.int16)
+    bgc = np.median(rgb[:6].reshape(-1, 3), axis=0).astype(np.int16)
+    light = bool(bgc.mean() > 128)
+    txt = (255 - g) if light else g
+    x0, x1 = int(img.width * 0.12), int(img.width * 0.86)
+    col = txt[:, x0:x1]
+    lines = _runs((col > 215).sum(axis=1) > 3, min_len=6)
+    if not lines:
+        raise ValueError("No encontré texto en una de las capturas.")
+    first = lines[0]
+    gray = ((col[first[0]:first[1]] > 110) & (col[first[0]:first[1]] < 190)).sum()
+    text_lines = lines[1:] if (len(lines) > 1 and gray > 40) else lines
+    ty0, ty1 = text_lines[0][0], text_lines[-1][1]
+    ink = (np.abs(rgb[ty0:ty1, x0:x1] - bgc).sum(axis=2) > 90).any(axis=0)
+    xs = np.where(ink)[0]
+    tx0, tx1 = x0 + int(xs[0]), x0 + int(xs[-1]) + 1
+    crop = img.crop((max(0, tx0 - 2), max(0, ty0 - 4), min(img.width, tx1 + 2), min(img.height, ty1 + 6)))
+    return crop, tuple(int(v) for v in bgc), light
 
 
 def make_bubble(src: str | Path | Image.Image) -> Bubble:
@@ -456,7 +494,7 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
         [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
          "-i", "-", "-i", str(wav), "-map", "0:v", "-map", "1:a",
          "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-maxrate", "12M", "-bufsize", "24M", "-profile:v", "high", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)],
+         "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-shortest", "-movflags", "+faststart", str(out)],
         stdin=subprocess.PIPE)
     total = max(1, int(duration * FPS))
     i = 0

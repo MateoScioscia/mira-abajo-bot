@@ -19,6 +19,21 @@ Reglas:
 - Si algo falla, aparece un archivo `ERROR ….txt` en **videos finales** con el motivo.
 - Solo se usan videos con el permiso del dueño.
 
+## Publicación en Instagram
+
+- Cada reel terminado queda en **videos finales** junto con un `.txt` del mismo nombre con la descripción
+  (gancho con un comentario + "👇 Mirá abajo" + 5 hashtags según el tema). Podés editar el `.txt` antes de que salga.
+  Para escribirla vos desde el principio, subí un `.txt` junto con el video y las capturas.
+- Se publica solo, uno por franja: **12:30, 19:30 y 22:00** (hora Argentina), máximo 3 por día.
+- Antes de publicar se controla la calidad (1080×1920, duración, audio, bitrate). Si algo falla, el nombre pasa a
+  decir `REVISAR calidad` y no se publica. Lo que diga `REVISAR` en el nombre nunca se publica solo:
+  sacale esa parte al nombre para liberarlo.
+- Lo publicado se mueve a **videos finales/publicados** y el `.txt` guarda el link.
+- Para publicar en el momento: **Actions → Editar reels → Run workflow** y tildá *publicar ya*.
+
+Secretos de Meta (solo para la primera conexión): `META_APP_ID`, `META_APP_SECRET`, `META_USER_TOKEN`.
+El robot los cambia por un token de página que no vence y lo guarda en `mira-abajo-config.json` dentro de la carpeta **Mira abajo**.
+
 ## Qué hace la edición
 
 - Cada comentario se muestra solo con su texto (sin usuario, foto, likes ni "Responder").

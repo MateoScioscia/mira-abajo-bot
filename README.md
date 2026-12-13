@@ -15,6 +15,7 @@ En 5–15 minutos aparece el reel terminado en **videos finales**. Los originale
 Reglas:
 - Las capturas aparecen en el orden de su nombre de archivo (IMG_2506, IMG_2507…).
 - Para cortar el final (propaganda, cierre de la cuenta), poné en el nombre del video o de su carpeta `corte 8` → se corta en el segundo 8.
+- Título arriba del video (gancho): automático, sacado de los comentarios. Con el secreto `GEMINI_API_KEY` (Google AI Studio, gratis) lo escribe Gemini; sin él, plantillas según el tema. Aparece los primeros 4 segundos y encabeza la descripción.
 - La marca de agua de Instagram (ícono + @nombre + canción) se difumina siempre: el robot detecta el ícono en sus dos
   sectores fijos (arriba a la derecha / medio a la izquierda) y tapa el sector completo mientras la marca está ahí.
   Si no la encuentra en ningún momento, el archivo final termina en `REVISAR marca`.

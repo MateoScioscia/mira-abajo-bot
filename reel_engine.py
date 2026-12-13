@@ -26,16 +26,27 @@ from PIL import Image, ImageDraw, ImageFilter
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 
 # ---------------- parámetros de estilo ----------------
-W, H, FPS = 720, 1280, 30
+import os as _os
+# Resolución de salida: 1080x1920 (máxima de los reels). Todo lo demás escala con K.
+W = int(_os.environ.get("REEL_WIDTH", "1080"))
+H = W * 16 // 9
+FPS = 30
+K = W / 720
+
+
+def px(v: float) -> int:
+    return int(round(v * K))
+
+
 SR = 48000
-SCALE = 0.42             # px de la captura -> px del video (tamaño del texto)
-PAD_X, PAD_Y = 24, 14    # margen interno del globito
-RADIUS = 20
-GAP = 6                  # separación vertical entre globitos
-STEP_X = 28              # corrimiento diagonal por globito
-START_X = 40
-BOTTOM_EDGE = 1240       # borde inferior de la pila de abajo
-TOP_EDGE = 80            # borde superior de la pila de arriba
+SCALE = 0.42 * K             # px de la captura -> px del video (tamaño del texto)
+PAD_X, PAD_Y = px(24), px(14)    # margen interno del globito
+RADIUS = px(20)
+GAP = px(6)                  # separación vertical entre globitos
+STEP_X = px(28)              # corrimiento diagonal por globito
+START_X = px(40)
+BOTTOM_EDGE = H - px(40)       # borde inferior de la pila de abajo
+TOP_EDGE = px(80)            # borde superior de la pila de arriba
 ANIM = 0.18              # duración de la animación de entrada (s)
 POP_GAIN = 0.55          # volumen del pop
 WM_THRESHOLD = 0.85      # similitud que por sí sola confirma una posición de la marca
@@ -44,7 +55,7 @@ WM_STABLE = 15           # cuadros en el mismo lugar para confirmar una posició
 WM_ACCEPT = 0.5          # similitud mínima en una posición confirmada
 WM_HOLD = 8              # cuadros extra de blur antes/después (fundidos)
 WM_MAX_GAP = FPS         # huecos sin detección <= 1 s se cubren con la posición más cercana
-WM_SEARCH_SCALE = 0.5    # la búsqueda se hace a media resolución (más rápido)
+WM_SEARCH_SCALE = 0.5 / K    # la búsqueda se hace a media resolución (más rápido)
 
 ProgressFn = Optional[Callable[[float, str], None]]
 
@@ -145,11 +156,11 @@ def make_bubble(src: str | Path | Image.Image) -> Bubble:
     bubble.paste(text, (PAD_X, PAD_Y))
     mask = Image.new("L", (bw, bh), 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, bw - 1, bh - 1], RADIUS, fill=255)
-    pad = 28
+    pad = px(28)
     canvas = Image.new("RGBA", (bw + 2 * pad, bh + 2 * pad), (0, 0, 0, 0))
     shadow = Image.new("L", canvas.size, 0)
-    ImageDraw.Draw(shadow).rounded_rectangle([pad, pad + 5, pad + bw, pad + bh + 5], RADIUS, fill=140)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(11))
+    ImageDraw.Draw(shadow).rounded_rectangle([pad, pad + px(5), pad + bw, pad + bh + px(5)], RADIUS, fill=140)
+    shadow = shadow.filter(ImageFilter.GaussianBlur(px(11)))
     canvas.paste(Image.new("RGBA", canvas.size, (0, 0, 0, 255)), (0, 0), shadow)
     b = bubble.convert("RGBA")
     b.putalpha(mask)
@@ -208,7 +219,7 @@ def watermark_parts(video: str | Path, ref_time: float, box: tuple[int, int, int
                 continue
             width = cols[-1] - cols[0]
             # el @nombre es una línea ancha y baja
-            if width >= 60 and (b - a) <= 45 and (best is None or width > best[3] - best[2]):
+            if width >= px(60) and (b - a) <= px(45) and (best is None or width > best[3] - best[2]):
                 best = (a, b, int(cols[0]), int(cols[-1]) + 1, roi)
         if best:
             break
@@ -224,8 +235,8 @@ def watermark_parts(video: str | Path, ref_time: float, box: tuple[int, int, int
     m = cv2.dilate((t > 170).astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
     # márgenes para cubrir el ícono: lo marcado alrededor del texto, simétrico a los costados
     left, right = c0, (x1 - x0) - c1
-    side = max(left, right, 8)
-    ext = (side, max(r0, 8), side, max((y1 - y0) - r1, 8))
+    side = max(left, right, px(8))
+    ext = (side, max(r0, px(8)), side, max((y1 - y0) - r1, px(8)))
     return [WmPart(t, m, piece.shape[1], piece.shape[0], ext)]
 
 
@@ -264,10 +275,10 @@ def track_watermark(video: str | Path, duration: float, parts: list[WmPart],
         pts = [(sc, x, y) for row in raw_hits for (sc, x, y) in [row[pi]] if sc >= WM_ANCHOR_MIN]
         anchors: list[tuple[int, int]] = []
         for sc, x, y in pts:
-            if any(abs(x - ax) <= 6 and abs(y - ay) <= 6 for ax, ay in anchors):
+            if any(abs(x - ax) <= px(6) and abs(y - ay) <= px(6) for ax, ay in anchors):
                 continue
-            same = sum(1 for sc2, x2, y2 in pts if abs(x2 - x) <= 6 and abs(y2 - y) <= 6)
-            strong = sum(1 for sc2, x2, y2 in pts if sc2 >= WM_THRESHOLD and abs(x2 - x) <= 6 and abs(y2 - y) <= 6)
+            same = sum(1 for sc2, x2, y2 in pts if abs(x2 - x) <= px(6) and abs(y2 - y) <= px(6))
+            strong = sum(1 for sc2, x2, y2 in pts if sc2 >= WM_THRESHOLD and abs(x2 - x) <= px(6) and abs(y2 - y) <= px(6))
             if same >= WM_STABLE or strong >= 3:
                 anchors.append((x, y))
         anchors_per_part.append(anchors)
@@ -275,7 +286,7 @@ def track_watermark(video: str | Path, duration: float, parts: list[WmPart],
         out_row: list[Optional[tuple[int, int, int, int]]] = []
         for pi, p in enumerate(parts):
             sc, x, y = row[pi]
-            ok = sc >= WM_ACCEPT and any(abs(x - ax) <= 6 and abs(y - ay) <= 6 for ax, ay in anchors_per_part[pi])
+            ok = sc >= WM_ACCEPT and any(abs(x - ax) <= px(6) and abs(y - ay) <= px(6) for ax, ay in anchors_per_part[pi])
             if ok:
                 el, eu, er, ed = p.ext
                 out_row.append((max(0, x - el), max(0, y - eu), min(W, x + p.w + er), min(H, y + p.h + ed)))
@@ -316,19 +327,20 @@ def track_watermark(video: str | Path, duration: float, parts: list[WmPart],
     return out
 
 
-def blur_box(frame_bgr: np.ndarray, box: tuple[int, int, int, int], margin: int = 10) -> None:
+def blur_box(frame_bgr: np.ndarray, box: tuple[int, int, int, int], margin: Optional[int] = None) -> None:
+    margin = px(10) if margin is None else margin
     x0, y0, x1, y1 = box
-    m = margin + 8
+    m = margin + px(8)
     X0, Y0, X1, Y1 = max(0, x0 - m), max(0, y0 - m), min(W, x1 + m), min(H, y1 + m)
     if X1 <= X0 or Y1 <= Y0:
         return
     roi = frame_bgr[Y0:Y1, X0:X1].astype(np.float32)
     small = cv2.resize(roi, (max(1, (X1 - X0) // 10), max(1, (Y1 - Y0) // 10)), interpolation=cv2.INTER_AREA)
-    blurred = cv2.GaussianBlur(cv2.resize(small, (X1 - X0, Y1 - Y0), interpolation=cv2.INTER_LINEAR), (0, 0), 6)
+    blurred = cv2.GaussianBlur(cv2.resize(small, (X1 - X0, Y1 - Y0), interpolation=cv2.INTER_LINEAR), (0, 0), px(6))
     mask = np.zeros((Y1 - Y0, X1 - X0), np.float32)
     cv2.rectangle(mask, (max(0, x0 - margin) - X0, max(0, y0 - margin) - Y0),
                   (min(W, x1 + margin) - X0, min(H, y1 + margin) - Y0), 1.0, -1)
-    mask = cv2.GaussianBlur(mask, (0, 0), 4)[..., None]
+    mask = cv2.GaussianBlur(mask, (0, 0), px(4))[..., None]
     frame_bgr[Y0:Y1, X0:X1] = (blurred * mask + roi * (1 - mask)).astype(np.uint8)
 
 
@@ -339,19 +351,19 @@ def suggest_watermark_box(video: str | Path, t: float) -> Optional[tuple[int, in
     frames = [cv2.cvtColor(grab_frame(video, x), cv2.COLOR_RGB2GRAY) for x in times]
     mn = np.min(frames, axis=0)
     bright = (mn > 200).astype(np.uint8) * 255
-    joined = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3)))
+    joined = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (px(15), px(3))))
     n, _, stats, _ = cv2.connectedComponentsWithStats(joined)
     best = None
     for i in range(1, n):
         x, y, w, h, area = stats[i]
-        if 80 <= w <= 420 and 10 <= h <= 40 and w / h >= 4 and 40 < y < H - 40:
+        if px(80) <= w <= px(420) and px(10) <= h <= px(40) and w / h >= 4 and px(40) < y < H - px(40):
             fill = area / (w * h)
             if fill > 0.25 and (best is None or w > best[2]):
                 best = (int(x), int(y), int(w), int(h))
     if not best:
         return None
     x, y, w, h = best
-    return (max(0, x - 12), max(0, y - 75), min(W, x + w + 12), min(H, y + h + 10))
+    return (max(0, x - px(12)), max(0, y - px(75)), min(W, x + w + px(12)), min(H, y + h + px(10)))
 
 
 def preview(video: str | Path, t: float, bubbles: Sequence[Bubble],
@@ -443,7 +455,7 @@ def render(video: str | Path, comments: Sequence[str | Path | Image.Image], out:
     writer = subprocess.Popen(
         [FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
          "-i", "-", "-i", str(wav), "-map", "0:v", "-map", "1:a",
-         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+         "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-maxrate", "12M", "-bufsize", "24M", "-profile:v", "high", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(out)],
         stdin=subprocess.PIPE)
     total = max(1, int(duration * FPS))

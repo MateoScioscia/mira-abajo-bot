@@ -36,6 +36,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import subprocess
 import tempfile
 import time
 import traceback
@@ -299,10 +300,30 @@ def _published_today(drive: Drive, pub_id: str, now: datetime) -> list[datetime]
     return out
 
 
+RETRY_SUFFIX = " - ERROR publicacion"          # falló una vez: se reintenta (re-codificado) una sola vez más
+FAILED_SUFFIX = " - ERROR publicacion reintentado"
+
+
+def _base_stem(name: str) -> str:
+    stem = name[:-4] if name.lower().endswith(".mp4") else name
+    return stem[: -len(RETRY_SUFFIX)] if stem.endswith(RETRY_SUFFIX) else stem
+
+
 def publish_queue(drive: Drive, f: dict[str, str]) -> list[dict]:
     items = drive.list_children(f["videos finales"])
-    return sorted([x for x in items if x["name"].lower().endswith(".mp4")
-                   and "REVISAR" not in x["name"] and "ERROR" not in x["name"]], key=_ts)
+    ok = [x for x in items if x["name"].lower().endswith(".mp4") and "REVISAR" not in x["name"]
+          and ("ERROR" not in x["name"] or x["name"][:-4].endswith(RETRY_SUFFIX))]
+    return sorted(ok, key=_ts)
+
+
+def _reencode(src: Path, dst: Path) -> None:
+    """Re-codifica con parámetros clásicos de Instagram (H.264 high 4.1, 30 fps, AAC 48 kHz) para el reintento."""
+    import imageio_ffmpeg
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-v", "error", "-i", str(src), "-map", "0:v:0", "-map", "0:a:0?",
+                    "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-maxrate", "9M", "-bufsize", "18M",
+                    "-profile:v", "high", "-level", "4.1", "-pix_fmt", "yuv420p", "-r", "30",
+                    "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-movflags", "+faststart",
+                    "-metadata", f"comment=miraabajo {time.time():.0f}", str(dst)], check=True)
 
 
 def _ig_configured(drive: Drive, root: str) -> bool:
@@ -390,7 +411,8 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
         queue = [x for x in queue if pick in x["name"].lower()]
         print(f"Elegido a mano: {len(queue)} reel(s) que contienen «{pick}»", flush=True)
     for item in queue:
-        stem = item["name"][:-4]
+        stem = _base_stem(item["name"])
+        retry = item["name"][:-4].endswith(RETRY_SUFFIX)
         siblings = {x["name"]: x for x in drive.list_children(f["videos finales"])}
         txt = siblings.get(f"{stem}.txt")
         with tempfile.TemporaryDirectory() as tmp:
@@ -408,22 +430,48 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
             else:
                 cap = _caption_from_processed(drive, f, stem)
                 txt = {"id": drive.upload_text(cap, f["videos finales"], f"{stem}.txt"), "name": f"{stem}.txt"}
-            print(f"Publicando en Instagram (@{cfg.get('username')})…", flush=True)
-            try:
-                link = IG.publish_reel(cfg, p, cap, log=lambda m: print(m, flush=True))
-            except Exception as e:
-                print(f"Falló la publicación: {e}", flush=True)
-                drive.rename(item["id"], f"{stem} - ERROR publicacion.mp4")
-                drive.upload_text(f"No se pudo publicar «{stem}».\n\nMotivo: {e}\n\nPara reintentar, sacale "
-                                  f"' - ERROR publicacion' al nombre del video.", f["videos finales"],
-                                  f"ERROR publicacion - {stem}.txt")
-                raise
+            print(f"Publicando en Instagram (@{cfg.get('username')})" + (" (reintento)" if retry else "") + "…",
+                  flush=True)
+            log = lambda m: print(m, flush=True)
+            link, err = None, None
+            attempts = [p] if not retry else []
+            for n in range(2):
+                if n or retry:
+                    # Instagram a veces rechaza un archivo puntual ("ProcessingFailedError"): se re-codifica y se reintenta
+                    p2 = Path(tmp) / f"reel_{n}.mp4"
+                    print("Re-codificando el video para reintentar…", flush=True)
+                    _reencode(p, p2)
+                    attempts.append(p2)
+                try:
+                    link = IG.publish_reel(cfg, attempts[-1], cap, log=log)
+                    break
+                except Exception as e:
+                    err = e
+                    print(f"Falló la publicación: {e}", flush=True)
+                    if retry:
+                        break
+                    time.sleep(20)
+            if link is None:
+                drive.rename(item["id"], f"{stem}{FAILED_SUFFIX}.mp4")
+                old_err = siblings.get(f"ERROR publicacion - {stem}.txt")
+                msg = (f"No se pudo publicar «{stem}», ni re-codificándolo.\n\nMotivo: {err}\n\nPara reintentar, "
+                       f"sacale '{FAILED_SUFFIX}' al nombre del video.")
+                if old_err:
+                    drive.update_text(old_err["id"], msg)
+                else:
+                    drive.upload_text(msg, f["videos finales"], f"ERROR publicacion - {stem}.txt")
+                raise err
+            if retry and (old_err := siblings.get(f"ERROR publicacion - {stem}.txt")):
+                try:
+                    drive.trash(old_err["id"])
+                except Exception:
+                    pass
         if test:
             print(f"Publicado en modo PRUEBA (queda en la cola): {link}", flush=True)
             return
         stamp = _now().strftime("%Y-%m-%d %H%M")
         drive.move(item["id"], pub, f["videos finales"])
-        drive.rename(item["id"], f"{stamp} - {item['name']}")
+        drive.rename(item["id"], f"{stamp} - {stem}.mp4")
         drive.update_text(txt["id"], f"{cap}\n\n---\nPublicado: {link}")
         drive.move(txt["id"], pub, f["videos finales"])
         drive.rename(txt["id"], f"{stamp} - {txt['name']}")

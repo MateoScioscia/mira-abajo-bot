@@ -140,19 +140,34 @@ def _valid(title: str, comments: list[str]) -> bool:
     return all(nt != _norm(c) or not c for c in comments)
 
 
+def _parse_title(txt: str) -> str:
+    txt = txt.strip()
+    m = re.search(r"\{.*\}", txt, re.S)
+    if m:
+        try:
+            return str(json.loads(m.group(0)).get("titulo", "")).strip().strip('"')
+        except Exception:
+            pass
+    m = re.search(r'"titulo"\s*:\s*"([^"\n]+)', txt)
+    if m:
+        return m.group(1).strip()
+    raise ValueError(f"respuesta sin título: {txt[:80]!r}")
+
+
 def gemini_title(comments: list[str], key: str, log=print) -> str | None:
     lines = "\n".join(f"- {c}" for c in comments if c.strip())
     if not lines:
         return None
     body = {"contents": [{"parts": [{"text": PROMPT.format(comments=lines)}]}],
             "generationConfig": {"temperature": 1.0, "responseMimeType": "application/json",
-                                 "maxOutputTokens": 200}}
+                                 "maxOutputTokens": 4096}}
     for model in _pick_models(key):
         for _ in range(2):
             try:
                 out = _req(f"{API}/models/{model}:generateContent", key, body)
-                txt = out["candidates"][0]["content"]["parts"][0]["text"]
-                title = str(json.loads(txt).get("titulo", "")).strip().strip('"')
+                parts = out["candidates"][0]["content"]["parts"]
+                txt = "".join(x.get("text", "") for x in parts if not x.get("thought"))
+                title = _parse_title(txt)
             except urllib.error.HTTPError as e:
                 log(f"Gemini ({model}) respondió {e.code}")
                 break                                   # probar el siguiente modelo

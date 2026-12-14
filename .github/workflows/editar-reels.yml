@@ -2,6 +2,9 @@ name: Editar reels
 # Robot de Mira Abajo: edita los reels desde Google Drive
 
 on:
+  push:                          # "correr ya": cualquier cambio en este archivo dispara una corrida
+    branches: [main]
+    paths: [".github/correr-ya"]
   schedule:
     - cron: "*/10 * * * *"      # cada 10 minutos (GitHub puede demorar unos minutos más)
   workflow_dispatch:             # botón "Run workflow" para correrlo al toque

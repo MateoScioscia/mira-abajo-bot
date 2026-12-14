@@ -429,7 +429,10 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "reel.mp4"
             drive.download(item["id"], p)
-            probs = quality_problems(p)
+            try:
+                probs = quality_problems(p)
+            except Exception as e:                      # archivo roto o que no es un video
+                probs = [f"no se pudo leer el video ({e})"]
             if probs:
                 print(f"«{stem}» no pasa el control de calidad: " + "; ".join(probs), flush=True)
                 drive.rename(item["id"], f"{stem} - REVISAR calidad.mp4")
@@ -503,36 +506,59 @@ def _video_specific(e: Exception) -> bool:
                                 "2207", "Meta 400"))
 
 
+REJECT_LOG = "no publicados.txt"
+
+
+def _log_rejected(drive: Drive, f: dict[str, str], stem: str, err) -> None:
+    kids = {x["name"]: x for x in drive.list_children(f["videos finales"])}
+    line = f"{_now():%Y-%m-%d %H:%M} | {stem} | Instagram no lo aceptó: {str(err)[:160]}"
+    if (h := kids.get(REJECT_LOG)):
+        drive.update_text(h["id"], drive.download_text(h["id"]).rstrip("\n") + "\n" + line + "\n")
+    else:
+        drive.upload_text("Videos que Instagram no aceptó (fueron a la papelera; se pueden recuperar 30 días)\n"
+                          + line + "\n", f["videos finales"], REJECT_LOG)
+
+
+def _discard_everywhere(drive: Drive, f: dict[str, str], stem: str) -> int:
+    """Manda a la papelera todo lo de ese reel: finales (también versiones reemplazadas), sus .txt y su carpeta
+    de 'procesados' (original + capturas), para que no vuelva a entrar en la cola por ningún lado."""
+    m = re.search(r"Mira Abajo (\d{4}-\d{2}-\d{2} \d{4}) - (.+)$", stem)
+    label = m.group(2) if m else stem
+    n = 0
+    places = [f["videos finales"]] + [x["id"] for x in drive.list_children(f["videos finales"])
+                                      if x["name"] == NOT_PUBLISHED]
+    same = re.compile(rf" - {re.escape(label)}(?: - [^/]*)?\.(?:mp4|txt)$", re.IGNORECASE)
+    for parent in places:
+        for x in drive.list_children(parent):
+            if same.search(x["name"]):
+                drive.trash(x["id"]); n += 1
+    for x in drive.list_children(f["procesados"]):
+        if x["name"].endswith(f" - {label}") or x["name"] == label:
+            drive.trash(x["id"]); n += 1
+    return n
+
+
 def _set_aside(drive: Drive, f: dict[str, str], item: dict, txt: dict | None, siblings: dict, stem: str,
                err: Exception | None) -> None:
-    """Mueve un reel que Instagram no acepta a 'videos finales/no publicados' con una nota del motivo."""
-    dest = drive.find_or_create_folder(f["videos finales"], NOT_PUBLISHED)
-    drive.move(item["id"], dest, f["videos finales"])
-    drive.rename(item["id"], f"{stem}.mp4")
-    if txt:
-        drive.move(txt["id"], dest, f["videos finales"])
-    drive.upload_text(f"Instagram no aceptó «{stem}» (ni re-codificado), así que el robot lo apartó y siguió con "
-                      f"el próximo de la cola.\n\nMotivo que dio Instagram: {err}\n\nSuele pasar cuando ese mismo "
-                      f"video ya se había subido antes a la cuenta (por ejemplo en una prueba).",
-                      dest, f"MOTIVO - {stem}.txt")
-    for name in (f"ERROR publicacion - {stem}.txt",):
-        if (x := siblings.get(name)):
-            try:
-                drive.trash(x["id"])
-            except Exception:
-                pass
-    print(f"«{stem}» apartado en '{NOT_PUBLISHED}': Instagram no lo acepta. Sigo con el próximo.", flush=True)
+    """Instagram no acepta este reel: va a la papelera con todo lo suyo y queda anotado en 'no publicados.txt'."""
+    _log_rejected(drive, f, stem, err)
+    n = _discard_everywhere(drive, f, stem)
+    print(f"«{stem}»: Instagram no lo acepta → a la papelera ({n} archivo/s). Sigo con el próximo.", flush=True)
 
 
 def _set_aside_old_failures(drive: Drive, f: dict[str, str]) -> None:
-    """Los que quedaron marcados como 'ERROR publicacion reintentado' (versión anterior) van a 'no publicados'."""
+    """Restos de versiones anteriores: 'ERROR publicacion reintentado' y la carpeta 'no publicados'."""
     kids = drive.list_children(f["videos finales"])
-    siblings = {x["name"]: x for x in kids}
     for x in kids:
         if x["name"].lower().endswith(".mp4") and x["name"][:-4].endswith(FAILED_SUFFIX):
             stem = x["name"][:-4][: -len(FAILED_SUFFIX)]
-            _set_aside(drive, f, x, siblings.get(f"{stem}.txt"), siblings, stem,
-                       Exception("rechazado dos veces (ProcessingFailedError)"))
+            _set_aside(drive, f, x, None, {}, stem, Exception("rechazado dos veces (ProcessingFailedError)"))
+    for folder in [x for x in kids if x["name"] == NOT_PUBLISHED]:
+        for x in drive.list_children(folder["id"]):
+            if x["name"].lower().endswith(".mp4"):
+                _set_aside(drive, f, x, None, {}, x["name"][:-4], Exception("rechazado (ProcessingFailedError)"))
+        if not drive.list_children(folder["id"]):
+            drive.trash(folder["id"])
 
 
 HISTORY_NAME = "historial publicaciones.txt"
@@ -573,13 +599,6 @@ def cleanup_old(drive: Drive, f: dict[str, str]) -> None:
         m = _FINAL_RE.search(x["name"])
         if m and (folder := procesados.get(f"{m.group(1)} - {m.group(2)}")):
             drive.trash(folder["id"]); trashed += 1
-    # reels que Instagram no aceptó
-    np_items = [x for x in drive.list_children(f["videos finales"]) if x["name"] == NOT_PUBLISHED]
-    for folder in np_items:
-        for x in drive.list_children(folder["id"]):
-            m = re.search(r"Mira Abajo (\d{4}-\d{2}-\d{2}) (\d{4})", x["name"])
-            if m and datetime.strptime(m.group(1) + m.group(2), "%Y-%m-%d%H%M").replace(tzinfo=ART) < limit:
-                drive.trash(x["id"]); trashed += 1
     # finales reemplazados por una reedición
     for x in drive.list_children(f["videos finales"]):
         m = _FINAL_RE.search(x["name"].replace(".txt", ".mp4"))
@@ -648,11 +667,18 @@ def main() -> int:
         reedit_batch(drive, f, reedit)
     batches, notes = find_batches(drive, f)
     due, why = publish_due(drive, f, force, root)
+    leftovers = any(x["name"] == NOT_PUBLISHED or x["name"][:-4].endswith(FAILED_SUFFIX)
+                    for x in drive.list_children(f["videos finales"]))
     if check_only:
-        _output(f"pending={'true' if (batches or due) else 'false'}")
+        _output(f"pending={'true' if (batches or due or leftovers) else 'false'}")
         print(f"Lotes listos: {len(batches)}" + (f" · {'; '.join(notes)}" if notes else "")
               + f" · Instagram: {why}")
         return 0
+    if leftovers:
+        try:
+            _set_aside_old_failures(drive, f)
+        except Exception:
+            traceback.print_exc()
     if not batches and not due:
         print("Nada para hacer" + (f": {'; '.join(notes)}" if notes else "") + f" · Instagram: {why}")
         return 0

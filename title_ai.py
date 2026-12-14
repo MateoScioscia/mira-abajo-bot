@@ -148,7 +148,7 @@ def _parse_title(txt: str) -> str:
             return str(json.loads(m.group(0)).get("titulo", "")).strip().strip('"')
         except Exception:
             pass
-    m = re.search(r'"titulo"\s*:\s*"([^"\n]+)', txt)
+    m = re.search(r'"titulo"\s*:\s*"([^"\n]+)"', txt)
     if m:
         return m.group(1).strip()
     raise ValueError(f"respuesta sin título: {txt[:80]!r}")

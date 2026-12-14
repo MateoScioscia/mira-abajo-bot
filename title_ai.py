@@ -96,7 +96,7 @@ def template_title(comments: list[str], seed: str = "") -> str:
 
 
 # ---------------- Gemini ----------------
-def _req(url: str, key: str, body: dict | None = None, timeout: int = 40) -> dict:
+def _req(url: str, key: str, body: dict | None = None, timeout: int = 120) -> dict:
     data = json.dumps(body).encode() if body is not None else None
     r = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET",
                                headers={"x-goog-api-key": key, "Content-Type": "application/json"})

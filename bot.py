@@ -415,6 +415,7 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
         print("Instagram todavía no está conectado: no se publica.", flush=True)
         return
     pub = drive.find_or_create_folder(f["videos finales"], "publicados")
+    _set_aside_old_failures(drive, f)
     queue = publish_queue(drive, f)
     pick = os.environ.get("PUBLISH_PICK", "").strip().lower()
     if pick:
@@ -458,19 +459,18 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
                 except Exception as e:
                     err = e
                     print(f"Falló la publicación: {e}", flush=True)
+                    if not _video_specific(e):
+                        # problema general (conexión, permisos, Instagram caído): el video queda en la cola tal cual,
+                        # se reintenta en la próxima corrida y, si sigue, avisa la alarma
+                        raise
                     if retry:
                         break
                     time.sleep(20)
             if link is None:
-                drive.rename(item["id"], f"{stem}{FAILED_SUFFIX}.mp4")
-                old_err = siblings.get(f"ERROR publicacion - {stem}.txt")
-                msg = (f"No se pudo publicar «{stem}», ni re-codificándolo.\n\nMotivo: {err}\n\nPara reintentar, "
-                       f"sacale '{FAILED_SUFFIX}' al nombre del video.")
-                if old_err:
-                    drive.update_text(old_err["id"], msg)
-                else:
-                    drive.upload_text(msg, f["videos finales"], f"ERROR publicacion - {stem}.txt")
-                raise err
+                # Instagram rechaza ESTE video (p. ej. porque ya pasó por la cuenta): se aparta solo y se sigue con
+                # el próximo de la cola en esta misma franja. No es una rotura de la automatización.
+                _set_aside(drive, f, item, txt, siblings, stem, err)
+                continue
             if retry and (old_err := siblings.get(f"ERROR publicacion - {stem}.txt")):
                 try:
                     drive.trash(old_err["id"])
@@ -488,6 +488,51 @@ def publish_one(drive: Drive, f: dict[str, str], root: str, test: bool = False) 
         print(f"Publicado: {link}", flush=True)
         return
     print("No hay reels que pasen el control de calidad para publicar.", flush=True)
+
+
+NOT_PUBLISHED = "no publicados"
+
+
+def _video_specific(e: Exception) -> bool:
+    """¿Instagram rechazó este video en particular (y no la cuenta, la conexión o los permisos)?"""
+    t = str(e)
+    if any(k in t for k in ("OAuth", "access token", "Error validating", "(#10)", "(#200)", "(#190)", "Meta 401",
+                            "Meta 403", "Meta 5", "timed out", "Connection", "URLError")):
+        return False
+    return any(k in t for k in ("ProcessingFailedError", "no pudo procesar el video", "rechazó la subida",
+                                "2207", "Meta 400"))
+
+
+def _set_aside(drive: Drive, f: dict[str, str], item: dict, txt: dict | None, siblings: dict, stem: str,
+               err: Exception | None) -> None:
+    """Mueve un reel que Instagram no acepta a 'videos finales/no publicados' con una nota del motivo."""
+    dest = drive.find_or_create_folder(f["videos finales"], NOT_PUBLISHED)
+    drive.move(item["id"], dest, f["videos finales"])
+    drive.rename(item["id"], f"{stem}.mp4")
+    if txt:
+        drive.move(txt["id"], dest, f["videos finales"])
+    drive.upload_text(f"Instagram no aceptó «{stem}» (ni re-codificado), así que el robot lo apartó y siguió con "
+                      f"el próximo de la cola.\n\nMotivo que dio Instagram: {err}\n\nSuele pasar cuando ese mismo "
+                      f"video ya se había subido antes a la cuenta (por ejemplo en una prueba).",
+                      dest, f"MOTIVO - {stem}.txt")
+    for name in (f"ERROR publicacion - {stem}.txt",):
+        if (x := siblings.get(name)):
+            try:
+                drive.trash(x["id"])
+            except Exception:
+                pass
+    print(f"«{stem}» apartado en '{NOT_PUBLISHED}': Instagram no lo acepta. Sigo con el próximo.", flush=True)
+
+
+def _set_aside_old_failures(drive: Drive, f: dict[str, str]) -> None:
+    """Los que quedaron marcados como 'ERROR publicacion reintentado' (versión anterior) van a 'no publicados'."""
+    kids = drive.list_children(f["videos finales"])
+    siblings = {x["name"]: x for x in kids}
+    for x in kids:
+        if x["name"].lower().endswith(".mp4") and x["name"][:-4].endswith(FAILED_SUFFIX):
+            stem = x["name"][:-4][: -len(FAILED_SUFFIX)]
+            _set_aside(drive, f, x, siblings.get(f"{stem}.txt"), siblings, stem,
+                       Exception("rechazado dos veces (ProcessingFailedError)"))
 
 
 HISTORY_NAME = "historial publicaciones.txt"
@@ -528,6 +573,13 @@ def cleanup_old(drive: Drive, f: dict[str, str]) -> None:
         m = _FINAL_RE.search(x["name"])
         if m and (folder := procesados.get(f"{m.group(1)} - {m.group(2)}")):
             drive.trash(folder["id"]); trashed += 1
+    # reels que Instagram no aceptó
+    np_items = [x for x in drive.list_children(f["videos finales"]) if x["name"] == NOT_PUBLISHED]
+    for folder in np_items:
+        for x in drive.list_children(folder["id"]):
+            m = re.search(r"Mira Abajo (\d{4}-\d{2}-\d{2}) (\d{4})", x["name"])
+            if m and datetime.strptime(m.group(1) + m.group(2), "%Y-%m-%d%H%M").replace(tzinfo=ART) < limit:
+                drive.trash(x["id"]); trashed += 1
     # finales reemplazados por una reedición
     for x in drive.list_children(f["videos finales"]):
         m = _FINAL_RE.search(x["name"].replace(".txt", ".mp4"))

@@ -313,7 +313,17 @@ def publish_queue(drive: Drive, f: dict[str, str]) -> list[dict]:
     items = drive.list_children(f["videos finales"])
     ok = [x for x in items if x["name"].lower().endswith(".mp4") and "REVISAR" not in x["name"]
           and ("ERROR" not in x["name"] or x["name"][:-4].endswith(RETRY_SUFFIX))]
-    return sorted(ok, key=_ts)
+    return sorted(ok, key=_queue_key)
+
+
+def _queue_key(item: dict) -> datetime:
+    """Orden de la cola: cuándo se editó el reel (fecha del nombre). Renombrarlo (p. ej. al marcar un error)
+    no lo manda al final."""
+    m = re.search(r"Mira Abajo (\d{4}-\d{2}-\d{2}) (\d{4})", item["name"])
+    if m:
+        return datetime.strptime(m.group(1) + m.group(2), "%Y-%m-%d%H%M").replace(tzinfo=ART)
+    t = item.get("createdTime") or item.get("modifiedTime", "")
+    return datetime.fromisoformat(t.replace("Z", "+00:00"))
 
 
 def _reencode(src: Path, dst: Path) -> None:
